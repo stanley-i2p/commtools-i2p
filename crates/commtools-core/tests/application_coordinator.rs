@@ -393,12 +393,11 @@ fn locked_contacts_persist_one_authoritative_offline_secret_before_sending_it() 
     };
 
     let mut authority_app = ApplicationCoordinator::new();
-    let authority_session = open_contact(
-        &mut authority_app,
-        ContactId::new("offline-authority").expect("contact id"),
-        authority,
-        None,
-    );
+    let authority_id = ContactId::new("offline-authority").expect("contact id");
+    authority_app
+        .open_contact_with_deaddrop(authority_id.clone(), authority, None)
+        .expect("open authority");
+    let authority_session = authority_app.session_for_contact(&authority_id).unwrap();
     let enrollment = authority_app
         .begin_contact_offline_enrollment(authority_session)
         .expect("begin enrollment");
@@ -423,6 +422,26 @@ fn locked_contacts_persist_one_authoritative_offline_secret_before_sending_it() 
         .expect("enrollment persistence action");
     let shared_secret = *persisted.shared_secret.expose_secret();
     assert!(shared_secret.iter().any(|byte| *byte != 0));
+    assert!(
+        authority_app
+            .enter_contact_offline(authority_session)
+            .is_err()
+    );
+    authority_app
+        .offline_enrollment_persistence_completed(
+            authority_session,
+            enrollment_id,
+            Err("disk".into()),
+        )
+        .expect("failed save");
+    assert!(
+        authority_app
+            .offline_coordinator(authority_session)
+            .is_none()
+    );
+    authority_app
+        .retry_offline_enrollment_persistence(authority_session, enrollment_id)
+        .expect("retry enrollment");
 
     let sent = authority_app
         .offline_enrollment_persistence_completed(authority_session, enrollment_id, Ok(()))
@@ -467,12 +486,11 @@ fn locked_contacts_persist_one_authoritative_offline_secret_before_sending_it() 
     );
 
     let mut receiver_app = ApplicationCoordinator::new();
-    let receiver_session = open_contact(
-        &mut receiver_app,
-        ContactId::new("offline-receiver").expect("contact id"),
-        receiver,
-        None,
-    );
+    let receiver_id = ContactId::new("offline-receiver").expect("contact id");
+    receiver_app
+        .open_contact_with_deaddrop(receiver_id.clone(), receiver, None)
+        .expect("open receiver");
+    let receiver_session = receiver_app.session_for_contact(&receiver_id).unwrap();
     let received = receiver_app
         .receive_contact_frame(
             receiver_session,
@@ -493,9 +511,80 @@ fn locked_contacts_persist_one_authoritative_offline_secret_before_sending_it() 
             _ => None,
         })
         .expect("receiver persistence action");
-    receiver_app
+    assert!(
+        authority_app
+            .share_deaddrop_servers(authority_session, authority_connection, &[])
+            .is_err()
+    );
+    let confirmed = receiver_app
         .offline_enrollment_persistence_completed(receiver_session, receiver_enrollment_id, Ok(()))
         .expect("persist received enrollment");
+    let confirmation = discovery_frame(confirmed);
+    let request = authority_app
+        .receive_contact_frame(authority_session, authority_connection, confirmation, 2_001)
+        .unwrap();
+    assert!(matches!(
+        request.actions.as_slice(),
+        [ApplicationAction::ShareDeaddropServers { .. }]
+    ));
+    let server = format!("{}.b32.i2p", "a".repeat(52));
+    let list = discovery_frame(
+        authority_app
+            .share_deaddrop_servers(
+                authority_session,
+                authority_connection,
+                std::slice::from_ref(&server),
+            )
+            .unwrap(),
+    );
+    assert!(
+        !list
+            .payload
+            .windows(server.len())
+            .any(|bytes| bytes == server.as_bytes())
+    );
+    let invalid = authority_app
+        .one_to_one_session(authority_session)
+        .unwrap()
+        .seal_application_frame(
+            MessageType::L,
+            701,
+            b"commtools:deaddrop:servers:1\ninvalid",
+        )
+        .unwrap();
+    let rejected = receiver_app
+        .receive_contact_frame(receiver_session, receiver_connection, invalid, 2_001)
+        .unwrap();
+    assert!(rejected.actions.is_empty());
+    assert!(matches!(
+        rejected.events.as_slice(),
+        [ApplicationEvent::OperationFailed { .. }]
+    ));
+    let merge = receiver_app
+        .receive_contact_frame(receiver_session, receiver_connection, list.clone(), 2_001)
+        .unwrap();
+    assert!(matches!(merge.actions.as_slice(), [
+        ApplicationAction::ShareDeaddropServers { .. },
+        ApplicationAction::MergeDeaddropServers { servers, .. }
+    ] if servers == &vec![server]));
+    let reply = discovery_frame(
+        receiver_app
+            .share_deaddrop_servers(receiver_session, receiver_connection, &[])
+            .unwrap(),
+    );
+    let response = authority_app
+        .receive_contact_frame(authority_session, authority_connection, reply, 2_001)
+        .unwrap();
+    assert!(
+        matches!(response.actions.as_slice(), [ApplicationAction::MergeDeaddropServers { servers, .. }] if servers.is_empty())
+    );
+    assert!(
+        receiver_app
+            .receive_contact_frame(receiver_session, receiver_connection, list, 2_001)
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 
     let duplicate = receiver_app
         .receive_contact_frame(
@@ -530,6 +619,64 @@ fn locked_contacts_persist_one_authoritative_offline_secret_before_sending_it() 
             ..
         } if reason.contains("cannot be replaced")
     )));
+
+    for (app, session, connection) in [
+        (&mut authority_app, authority_session, authority_connection),
+        (&mut receiver_app, receiver_session, receiver_connection),
+    ] {
+        app.disconnect_contact(session)
+            .expect("disconnect live chat");
+        app.connection_closed(session, connection)
+            .expect("close live stream");
+        assert_eq!(
+            app.offline_coordinator(session).unwrap().mode(),
+            commtools_core::OfflineCoordinatorMode::Standby
+        );
+        assert!(app.tick(3_000).unwrap().actions.is_empty());
+        assert!(
+            app.begin_offline_send(session, Frame::new(MessageType::U, 82, b"early"))
+                .is_err()
+        );
+        app.enter_contact_offline(session)
+            .expect("switch without reopening");
+        let send = app
+            .begin_offline_send(session, Frame::new(MessageType::U, 83, b"offline"))
+            .unwrap();
+        assert!(send.actions.iter().any(|action| matches!(
+            action,
+            ApplicationAction::Offline {
+                session_id,
+                action: OfflineCoordinatorAction::Put { .. },
+            } if *session_id == session
+        )));
+    }
+}
+
+#[test]
+fn unenrolled_transport_must_close_before_vault_lock() {
+    let mut app = ApplicationCoordinator::new();
+    let id = ContactId::new("unlocked").unwrap();
+    app.open_contact_with_deaddrop(
+        id.clone(),
+        unlocked_contact_session(ALICE_DESTINATION),
+        None,
+    )
+    .unwrap();
+    let session = app.session_for_contact(&id).unwrap();
+    assert!(app.enter_contact_offline(session).is_err());
+    let closing = app.begin_shutdown().unwrap();
+    assert!(closing.actions.iter().any(|action| matches!(
+        action,
+        ApplicationAction::Offline {
+            session_id,
+            action: OfflineCoordinatorAction::ShutdownDeaddrop,
+        } if *session_id == session
+    )));
+    let live = app.sam_shutdown_completed(session, Ok(())).unwrap();
+    assert!(live.actions.is_empty());
+    assert_eq!(app.phase(), ApplicationPhase::StoppingSessions);
+    let closed = app.deaddrop_shutdown_completed(session, Ok(())).unwrap();
+    assert!(closed.actions.contains(&ApplicationAction::LockVault));
 }
 
 #[test]
@@ -985,6 +1132,20 @@ fn shutdown_waits_for_pending_offline_persistence() {
     );
     assert_eq!(application.phase(), ApplicationPhase::LockingVault);
     assert_eq!(application.session_count(), 0);
+}
+
+fn discovery_frame(output: commtools_core::ApplicationOutput) -> Frame {
+    output
+        .actions
+        .into_iter()
+        .find_map(|action| match action {
+            ApplicationAction::OneToOne {
+                action: OneToOneAction::SendFrame { frame, .. },
+                ..
+            } if frame.message_type == MessageType::L => Some(frame),
+            _ => None,
+        })
+        .expect("encrypted discovery frame")
 }
 
 fn open_contact(

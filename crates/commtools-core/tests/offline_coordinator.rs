@@ -52,6 +52,72 @@ fn put_confirmation_advances_and_persists_exactly_once() {
 }
 
 #[test]
+fn late_put_after_live_sync_confirms_once_without_advancing_again() {
+    let (alice_session, bob_session, _, _) = ready_pinned_pair();
+    let alice_b32 = alice_session.config().local_b32();
+    let bob_b32 = bob_session.config().local_b32();
+    for (status, receive_base) in [(PutStatus::Stored, 1), (PutStatus::Exists, 4)] {
+        let mut alice = coordinator(alice_b32, bob_b32);
+        alice.enter_offline().unwrap();
+        let send = alice
+            .begin_send(Frame::new(MessageType::U, 43, b"pending"))
+            .unwrap();
+        let (id, index) = put_action(&send);
+        assert_eq!(index, 0);
+        alice.leave_offline().unwrap();
+
+        let sync = commtools_core::offline::OfflineIndexSync {
+            next_send: 0,
+            receive_base,
+        };
+        let frame = bob_session
+            .seal_application_frame(MessageType::I, 501, &sync.encode())
+            .unwrap();
+        let applied = alice.receive_index_sync(&alice_session, &frame).unwrap();
+        assert_eq!(
+            persisted_action(&applied).restore().unwrap().send_index(),
+            receive_base
+        );
+
+        let wrong_id = OfflineOperationId::new(id.get() + 1);
+        assert!(matches!(
+            alice.put_completed(wrong_id, stored_result(), 1_001),
+            Err(commtools_core::OfflineCoordinatorError::UnexpectedOperation { .. })
+        ));
+        assert!(alice.has_put_in_flight());
+        let result = PutResult {
+            status,
+            ..stored_result()
+        };
+        let completed = alice.put_completed(id, result, 1_002).unwrap();
+        assert!(matches!(
+            completed.events.as_slice(),
+            [OfflineCoordinatorEvent::SendConfirmed {
+                message_id: 43,
+                index: 0,
+                status: confirmed,
+                ..
+            }] if *confirmed == status
+        ));
+        assert!(!alice.has_put_in_flight());
+        assert_eq!(alice.mode(), OfflineCoordinatorMode::Standby);
+        assert_eq!(
+            persisted_action(&completed).restore().unwrap().send_index(),
+            receive_base
+        );
+        assert!(matches!(
+            alice.put_completed(id, stored_result(), 1_003),
+            Err(commtools_core::OfflineCoordinatorError::NoPutInProgress)
+        ));
+        alice.enter_offline().unwrap();
+        let next = alice
+            .begin_send(Frame::new(MessageType::U, 44, b"next"))
+            .unwrap();
+        assert_eq!(put_action(&next).1, receive_base);
+    }
+}
+
+#[test]
 fn failed_put_does_not_advance_or_persist_the_send_index() {
     let (alice_b32, bob_b32) = peer_b32s();
     let mut coordinator = coordinator(&alice_b32, &bob_b32);
@@ -87,6 +153,159 @@ fn failed_put_does_not_advance_or_persist_the_send_index() {
             .iter()
             .all(|action| !matches!(action, OfflineCoordinatorAction::PersistState { .. }))
     );
+}
+
+#[test]
+fn rotating_get_budget_covers_the_window_and_prioritizes_failures() {
+    let (a, b) = peer_b32s();
+    let mut receiver = coordinator(&b, &a);
+    receiver.enter_offline().unwrap();
+    let mut covered = std::collections::BTreeSet::new();
+    for sweep in 0..10 {
+        let now = 10_000 * (sweep + 1);
+        let mut output = receiver.tick(now).unwrap();
+        let mut selected = Vec::new();
+        while let Some((id, target)) = output.actions.iter().find_map(as_get_action) {
+            if let Some(turn) = receiver.get_fallback_turn(id) {
+                assert_eq!(
+                    target.kind,
+                    commtools_core::offline::OfflinePollKind::Window
+                );
+                selected.push((target.index, turn));
+                covered.insert(target.index);
+            }
+            let status = if sweep == 0 && target.index == 6 {
+                GetReplicaStatus::Failed
+            } else {
+                GetReplicaStatus::Miss
+            };
+            output = receiver
+                .get_completed(
+                    id,
+                    GetResult {
+                        replicas: vec![get_replica("drop", status, None)],
+                    },
+                    now + 1,
+                )
+                .unwrap();
+            assert_eq!(receiver.get_fallback_turn(id), None);
+        }
+        assert_eq!(selected.len(), 2);
+        if sweep == 1 {
+            assert!(selected.contains(&(6, 0)));
+        }
+    }
+    assert_eq!(covered, (0..8).collect());
+}
+
+#[test]
+fn skipped_index_keeps_its_rotation_turn_for_recovery() {
+    let (a, b) = peer_b32s();
+    let mut state = OfflineState::new(1).unwrap();
+    state.apply_remote_index_sync(commtools_core::offline::OfflineIndexSync {
+        next_send: 1,
+        receive_base: 0,
+    });
+    let mut receiver = OfflineCoordinator::new(SHARED_SECRET, &b, &a, state).unwrap();
+    receiver.enter_offline().unwrap();
+    for turn in 0..3 {
+        let now = 10_000 * (turn as u64 + 1);
+        let (id, target) = get_action(&receiver.tick(now).unwrap());
+        assert_eq!(target.index, 0);
+        assert_eq!(receiver.get_fallback_turn(id), Some(turn));
+        receiver
+            .get_completed(
+                id,
+                GetResult {
+                    replicas: vec![get_replica("primary", GetReplicaStatus::Miss, None)],
+                },
+                now + 1,
+            )
+            .unwrap();
+    }
+    assert_eq!(receiver.state().receive_base(), 1);
+    let mut output = receiver.tick(100_000).unwrap();
+    loop {
+        let (id, target) = get_action(&output);
+        if target.index == 0 {
+            assert_eq!(
+                target.kind,
+                commtools_core::offline::OfflinePollKind::RecoveryProbe
+            );
+            assert_eq!(receiver.get_fallback_turn(id), Some(3));
+            break;
+        }
+        output = receiver.get_failed(id, "unavailable", 100_001).unwrap();
+    }
+}
+
+#[test]
+fn replacement_only_message_authenticates_after_rotation_without_duplicate_delivery() {
+    let (a, b) = peer_b32s();
+    let sender = OfflineContext::new(SHARED_SECRET, &a, &b).unwrap();
+    let mut receiver = coordinator(&b, &a);
+    receiver.enter_offline().unwrap();
+    let frame = Frame::new(MessageType::U, 90, b"replacement only");
+    let target = OfflineState::default()
+        .prepare_send(&sender, &frame)
+        .unwrap();
+    let pool = (0..6).map(|n| format!("server-{n}")).collect::<Vec<_>>();
+    let selection = commtools_core::deaddrop_profile::select_message_replicas(
+        &target.key,
+        &pool,
+        &Default::default(),
+        1,
+    );
+    let replacement = selection
+        .rotating_get_server(&target.key, &pool, 2)
+        .unwrap();
+    for turn in 0..3 {
+        let now = 10_000 * (turn as u64 + 1);
+        let mut output = receiver.tick(now).unwrap();
+        let (id, first) = get_action(&output);
+        assert_eq!(first.key, target.key);
+        assert_eq!(receiver.get_fallback_turn(id), Some(turn));
+        let extra = selection
+            .rotating_get_server(&first.key, &pool, turn)
+            .unwrap();
+        let mut replicas = vec![get_replica("primary", GetReplicaStatus::Failed, None)];
+        if extra == replacement {
+            replicas.push(get_replica(
+                &extra,
+                GetReplicaStatus::Hit,
+                Some(target.blob.clone()),
+            ));
+        } else if turn == 0 {
+            replicas.push(get_replica(
+                &extra,
+                GetReplicaStatus::Hit,
+                Some(vec![0; 16]),
+            ));
+        }
+        output = receiver
+            .get_completed(id, GetResult { replicas }, now + 1)
+            .unwrap();
+        let received = output.events.iter().filter(|event| matches!(event,
+            OfflineCoordinatorEvent::FrameReceived { frame: received, .. } if received == &frame
+        )).count();
+        assert_eq!(received, usize::from(turn == 2));
+        assert_eq!(
+            receiver.state().receive_base(),
+            if turn == 2 { 1 } else { 0 }
+        );
+        while let Some((id, _)) = output.actions.iter().find_map(as_get_action) {
+            output = receiver
+                .get_completed(
+                    id,
+                    GetResult {
+                        replicas: vec![get_replica("primary", GetReplicaStatus::Miss, None)],
+                    },
+                    now + 2,
+                )
+                .unwrap();
+        }
+        assert!(!receiver.state().missing().any(|entry| entry.index == 0));
+    }
 }
 
 #[test]
@@ -272,6 +491,7 @@ fn leaving_offline_finishes_the_current_get_without_scheduling_another() {
     let (get_id, _) = get_action(&poll);
 
     let leaving = coordinator.leave_offline().expect("leave offline");
+    assert_eq!(coordinator.get_fallback_turn(get_id), None);
     assert_eq!(coordinator.mode(), OfflineCoordinatorMode::Standby);
     assert!(leaving.actions.is_empty());
 

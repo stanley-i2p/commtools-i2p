@@ -1,12 +1,12 @@
-use crate::deaddrop::{GetResult, PutResult, PutStatus};
+use crate::deaddrop::{GetReplicaStatus, GetResult, PutResult, PutStatus};
 use crate::offline::{
-    OfflineContext, OfflineError, OfflinePollObservation, OfflinePollResult, OfflinePollTarget,
-    OfflineSendTarget, OfflineState,
+    OfflineContext, OfflineError, OfflinePollKind, OfflinePollObservation, OfflinePollResult,
+    OfflinePollTarget, OfflineSendTarget, OfflineState,
 };
 use crate::one_to_one::{ConnectionId, OneToOneError, OneToOneSession};
 use crate::protocol::{Frame, MessageType};
 use crate::storage::{PersistedOfflineState, StorageError};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use thiserror::Error;
 
@@ -181,6 +181,62 @@ struct PendingPoll {
     queued: VecDeque<OfflinePollTarget>,
     current: Option<(OfflineOperationId, OfflinePollTarget)>,
     observations: Vec<OfflinePollObservation>,
+    fallback_indexes: Vec<u64>,
+}
+
+#[derive(Default)]
+struct GetRotation {
+    turns: BTreeMap<u64, usize>,
+    unavailable: BTreeSet<u64>,
+    next_window: u64,
+}
+
+impl GetRotation {
+    fn plan(&mut self, state: &OfflineState, targets: &[OfflinePollTarget]) -> Vec<u64> {
+        let window = targets
+            .iter()
+            .filter(|target| target.kind == OfflinePollKind::Window)
+            .map(|target| target.index)
+            .collect::<Vec<_>>();
+        let mut retain = state
+            .skipped()
+            .map(|entry| entry.index)
+            .collect::<BTreeSet<_>>();
+        retain.extend(window.iter().copied());
+        self.turns.retain(|index, _| retain.contains(index));
+        self.unavailable.retain(|index| retain.contains(index));
+        let priority = targets
+            .iter()
+            .find(|target| target.kind == OfflinePollKind::RecoveryProbe)
+            .map(|target| target.index)
+            .or_else(|| {
+                window
+                    .iter()
+                    .copied()
+                    .find(|index| *index < state.known_remote_next_send())
+            })
+            .or_else(|| {
+                window
+                    .iter()
+                    .copied()
+                    .find(|index| self.unavailable.contains(index))
+            })
+            .or_else(|| window.first().copied());
+        let mut selected = priority.into_iter().collect::<Vec<_>>();
+        let mut others = window
+            .iter()
+            .copied()
+            .filter(|index| Some(*index) != priority);
+        if let Some(index) = others
+            .clone()
+            .find(|index| *index >= self.next_window)
+            .or_else(|| others.next())
+        {
+            selected.push(index);
+            self.next_window = index.wrapping_add(1);
+        }
+        selected
+    }
 }
 
 pub struct OfflineCoordinator {
@@ -189,6 +245,7 @@ pub struct OfflineCoordinator {
     mode: OfflineCoordinatorMode,
     pending_put: Option<PendingPut>,
     pending_poll: Option<PendingPoll>,
+    get_rotation: GetRotation,
     last_poll_completed_ms: Option<u64>,
     pending_index_sync: Option<ConnectionId>,
     synced_connection: Option<ConnectionId>,
@@ -209,6 +266,7 @@ impl OfflineCoordinator {
             mode: OfflineCoordinatorMode::Standby,
             pending_put: None,
             pending_poll: None,
+            get_rotation: GetRotation::default(),
             last_poll_completed_ms: None,
             pending_index_sync: None,
             synced_connection: None,
@@ -248,6 +306,24 @@ impl OfflineCoordinator {
 
     pub fn has_poll_in_flight(&self) -> bool {
         self.pending_poll.is_some()
+    }
+
+    pub fn get_fallback_turn(&self, operation_id: OfflineOperationId) -> Option<usize> {
+        let poll = self.pending_poll.as_ref()?;
+        let (current, target) = poll.current.as_ref()?;
+        if self.mode != OfflineCoordinatorMode::Offline
+            || *current != operation_id
+            || !poll.fallback_indexes.contains(&target.index)
+        {
+            return None;
+        }
+        Some(
+            self.get_rotation
+                .turns
+                .get(&target.index)
+                .copied()
+                .unwrap_or(0),
+        )
     }
 
     pub fn persisted_state(&self) -> Result<PersistedOfflineState, OfflineCoordinatorError> {
@@ -346,7 +422,9 @@ impl OfflineCoordinator {
         let mut output = OfflineCoordinatorOutput::default();
         match result.status {
             PutStatus::Stored | PutStatus::Exists => {
-                self.state.confirm_send(pending.target.index)?;
+                if pending.target.index >= self.state.send_index() {
+                    self.state.confirm_send(pending.target.index)?;
+                }
                 output.events.push(OfflineCoordinatorEvent::SendConfirmed {
                     message_id: pending.message_id,
                     index: pending.target.index,
@@ -409,7 +487,9 @@ impl OfflineCoordinator {
             self.last_poll_completed_ms = Some(now_ms);
             return Ok(OfflineCoordinatorOutput::default());
         }
+        let fallback_indexes = self.get_rotation.plan(&self.state, &targets);
         self.pending_poll = Some(PendingPoll {
+            fallback_indexes,
             started_ms: now_ms,
             queued: targets.into(),
             current: None,
@@ -433,6 +513,19 @@ impl OfflineCoordinator {
         let classified = self
             .state
             .classify_get_result(&self.context, &target, &result);
+        if target.kind == OfflinePollKind::Window {
+            if result.replicas.iter().any(|replica| {
+                matches!(
+                    replica.status,
+                    GetReplicaStatus::Failed | GetReplicaStatus::Rejected
+                )
+            }) || !classified.rejected_blobs.is_empty()
+            {
+                self.get_rotation.unavailable.insert(target.index);
+            } else {
+                self.get_rotation.unavailable.remove(&target.index);
+            }
+        }
         let mut output = OfflineCoordinatorOutput::default();
         if classified.observation.outcome == crate::offline::OfflinePollOutcome::Authenticated {
             self.state.record_authenticated(target.index);
@@ -450,6 +543,9 @@ impl OfflineCoordinator {
         now_ms: u64,
     ) -> Result<OfflineCoordinatorOutput, OfflineCoordinatorError> {
         let target = self.take_current_poll_target(operation_id)?;
+        if target.kind == OfflinePollKind::Window {
+            self.get_rotation.unavailable.insert(target.index);
+        }
         let reason = reason.into();
         let observation = OfflinePollObservation {
             index: target.index,
@@ -730,6 +826,10 @@ impl OfflineCoordinator {
                 expected,
                 actual: operation_id,
             });
+        }
+        if poll.fallback_indexes.contains(&target.index) {
+            let turn = self.get_rotation.turns.entry(target.index).or_default();
+            *turn = turn.wrapping_add(1);
         }
         Ok(target)
     }

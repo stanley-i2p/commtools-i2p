@@ -28,7 +28,7 @@ use commtools_core::application::{
 use commtools_core::config::SamEndpoint;
 use commtools_core::deaddrop::{DeaddropClient, DeaddropConfig, GetResult, PutResult};
 use commtools_core::deaddrop_profile::{
-    record_get_result, record_put_result, select_deaddrop_servers,
+    ranked_deaddrop_servers, record_get_result, record_put_result, select_message_replicas,
 };
 use commtools_core::file_transfer::{
     FILE_TRANSFER_CHUNK_BYTES, FILE_TRANSFER_MAX_BYTES, FileTransferControl, sanitize_file_filename,
@@ -202,6 +202,7 @@ struct SessionResources {
     accepting: bool,
     incoming_image: InlineImageReceiver,
     deaddrop_operation_sequence: u64,
+    put_replacement_permit: Option<std::sync::Arc<()>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1806,16 +1807,23 @@ impl ApplicationDriver {
         {
             return Err(DriverError::SamIdentityMismatch);
         }
-        if offline.is_some() != deaddrop.is_some() {
+        if offline.is_some() && deaddrop.is_none() || staged_offline.is_some() && deaddrop.is_some()
+        {
             return Err(DriverError::OfflineResourceMismatch);
         }
-        let output = self.coordinator.open_contact_with_staged_offline(
-            contact_id,
-            session,
-            offline,
-            staged_offline,
-        )?;
+        let output = if deaddrop.is_some() {
+            self.coordinator
+                .open_contact_with_deaddrop(contact_id, session, offline)?
+        } else {
+            self.coordinator.open_contact_with_staged_offline(
+                contact_id,
+                session,
+                None,
+                staged_offline,
+            )?
+        };
         let session_id = opened_session_id(&output, ResourceKind::Contact)?;
+        let startup = deaddrop.clone();
         self.resources.insert(
             session_id,
             SessionResources {
@@ -1827,10 +1835,34 @@ impl ApplicationDriver {
                 accepting: false,
                 incoming_image: InlineImageReceiver::default(),
                 deaddrop_operation_sequence: 0,
+                put_replacement_permit: None,
             },
         );
         self.process_output(output)?;
+        if let Some(client) = startup {
+            self.start_deaddrop_transport(session_id, client);
+        }
         Ok(session_id)
+    }
+
+    fn start_deaddrop_transport(&mut self, session_id: SessionId, client: DeaddropClient) {
+        let tx = self.completions_tx.clone();
+        if let Err(error) = self.spawn(async move {
+            if let Err(error) = client.start().await {
+                let _ = tx
+                    .send(Completion::DeaddropStartupFailed {
+                        session_id,
+                        reason: error.to_string(),
+                    })
+                    .await;
+            }
+        }) {
+            self.push_failure(
+                Some(session_id),
+                "start deaddrop transport",
+                error.to_string(),
+            );
+        }
     }
 
     fn open_transient(
@@ -1860,6 +1892,7 @@ impl ApplicationDriver {
                 accepting: false,
                 incoming_image: InlineImageReceiver::default(),
                 deaddrop_operation_sequence: 0,
+                put_replacement_permit: None,
             },
         );
         self.process_output(output)?;
@@ -1893,6 +1926,7 @@ impl ApplicationDriver {
                 accepting: false,
                 incoming_image: InlineImageReceiver::default(),
                 deaddrop_operation_sequence: 0,
+                put_replacement_permit: None,
             },
         );
         self.process_output(output)?;
@@ -2062,6 +2096,9 @@ impl ApplicationDriver {
 
     pub fn close_session(&mut self, session_id: SessionId) -> Result<(), DriverError> {
         let output = self.coordinator.close_session(session_id)?;
+        if let Some(resources) = self.resources.get_mut(&session_id) {
+            resources.put_replacement_permit = None;
+        }
         self.process_output(output)
     }
 
@@ -2138,6 +2175,9 @@ impl ApplicationDriver {
 
     pub fn leave_contact_offline(&mut self, session_id: SessionId) -> Result<(), DriverError> {
         let output = self.coordinator.leave_contact_offline(session_id)?;
+        if let Some(resources) = self.resources.get_mut(&session_id) {
+            resources.put_replacement_permit = None;
+        }
         self.process_output(output)
     }
 
@@ -4016,6 +4056,9 @@ impl ApplicationDriver {
             return Ok(());
         }
         self.shutdown_requested = true;
+        for resources in self.resources.values_mut() {
+            resources.put_replacement_permit = None;
+        }
         let pending = self
             .pending_contact_opens
             .keys()
@@ -5044,6 +5087,35 @@ impl ApplicationDriver {
                 self.dispatch_offline(session_id, action)?;
                 Ok(None)
             }
+            ApplicationAction::ShareDeaddropServers {
+                session_id,
+                connection_id,
+            } => match self.share_deaddrop_servers(session_id, connection_id) {
+                Ok(output) => Ok(Some(output)),
+                Err(error) => {
+                    self.push_failure(
+                        Some(session_id),
+                        "share deaddrop servers",
+                        error.to_string(),
+                    );
+                    Ok(None)
+                }
+            },
+            ApplicationAction::MergeDeaddropServers {
+                session_id,
+                connection_id,
+                servers,
+            } => {
+                if let Err(error) = self.merge_deaddrop_servers(session_id, connection_id, servers)
+                {
+                    self.push_failure(
+                        Some(session_id),
+                        "merge deaddrop servers",
+                        error.to_string(),
+                    );
+                }
+                Ok(None)
+            }
             ApplicationAction::PersistContactOffline {
                 session_id,
                 contact_id,
@@ -5313,11 +5385,22 @@ impl ApplicationDriver {
                 target,
             } => {
                 let client = self.deaddrop(session_id)?;
-                let servers = self.deaddrop_operation_servers(session_id)?;
+                let (servers, ranked) = self.deaddrop_server_plan(session_id, &target.key, true)?;
+                let permit = std::sync::Arc::new(());
+                let allowed = std::sync::Arc::downgrade(&permit);
+                if !self.shutdown_requested {
+                    self.resource_mut(session_id)?.put_replacement_permit = Some(permit);
+                }
                 let tx = self.completions_tx.clone();
                 self.spawn(async move {
                     let result = client
-                        .put_to_servers(&target.key, &target.blob, &servers)
+                        .put_with_replacements(
+                            &target.key,
+                            &target.blob,
+                            &servers.operation,
+                            &ranked,
+                            move || allowed.upgrade().is_some(),
+                        )
                         .await
                         .map_err(|error| error.to_string());
                     let _ = tx
@@ -5334,17 +5417,29 @@ impl ApplicationDriver {
                 target,
             } => {
                 let client = self.deaddrop(session_id)?;
-                let servers = self.deaddrop_operation_servers(session_id)?;
+                let turn = self
+                    .coordinator
+                    .offline_coordinator(session_id)
+                    .filter(|_| !self.shutdown_requested)
+                    .and_then(|offline| offline.get_fallback_turn(operation_id));
+                let (mut selection, servers) =
+                    self.deaddrop_server_plan(session_id, &target.key, false)?;
+                if let Some(server) =
+                    turn.and_then(|turn| selection.rotating_get_server(&target.key, &servers, turn))
+                {
+                    selection.operation.push(server);
+                }
                 let tx = self.completions_tx.clone();
                 self.spawn(async move {
                     let result = client
-                        .get_from_servers(&target.key, &servers)
+                        .get_from_servers(&target.key, &selection.operation)
                         .await
                         .map_err(|error| error.to_string());
                     let _ = tx
                         .send(Completion::OfflineGet {
                             session_id,
                             operation_id,
+                            primary: selection.active,
                             result,
                         })
                         .await;
@@ -5364,6 +5459,7 @@ impl ApplicationDriver {
                 Err(DriverError::UnexpectedOfflinePersistenceAction)
             }
             OfflineCoordinatorAction::ShutdownDeaddrop => {
+                self.resource_mut(session_id)?.put_replacement_permit = None;
                 let client = self.deaddrop(session_id)?;
                 let tx = self.completions_tx.clone();
                 self.spawn(async move {
@@ -5860,9 +5956,10 @@ impl ApplicationDriver {
                 operation_id,
                 result,
             } => {
-                if !self.resources.contains_key(&session_id) {
+                let Some(resources) = self.resources.get_mut(&session_id) else {
                     return Ok(());
-                }
+                };
+                resources.put_replacement_permit = None;
                 if self
                     .coordinator
                     .offline_coordinator(session_id)
@@ -5904,7 +6001,8 @@ impl ApplicationDriver {
             Completion::OfflineGet {
                 session_id,
                 operation_id,
-                result,
+                primary,
+                mut result,
             } => {
                 if !self.resources.contains_key(&session_id) {
                     return Ok(());
@@ -5931,6 +6029,9 @@ impl ApplicationDriver {
                         error.to_string(),
                     );
                 }
+                if let Ok(result) = &mut result {
+                    retain_primary_misses(result, &primary);
+                }
                 let output = match result {
                     Ok(result) => self.coordinator.offline_get_completed(
                         session_id,
@@ -5953,6 +6054,11 @@ impl ApplicationDriver {
                         .coordinator
                         .sam_shutdown_completed(session_id, result)?;
                     self.process_output(output)?;
+                }
+            }
+            Completion::DeaddropStartupFailed { session_id, reason } => {
+                if self.session_is_open(session_id) && !self.deaddrop(session_id)?.is_started() {
+                    self.push_failure(Some(session_id), "start deaddrop transport", reason);
                 }
             }
             Completion::DeaddropShutdown { session_id, result } => {
@@ -6037,6 +6143,12 @@ impl ApplicationDriver {
                 error.to_string(),
             );
             self.close_session(session_id)?;
+        } else if self.resource(session_id)?.deaddrop.is_none() {
+            self.push_failure(
+                Some(session_id),
+                "start deaddrop transport",
+                "No deaddrop servers configured. Close the contact to add a server.".into(),
+            );
         }
         Ok(())
     }
@@ -6650,10 +6762,139 @@ impl ApplicationDriver {
             .ok_or(DriverError::MissingDeaddrop(session_id))
     }
 
-    fn deaddrop_operation_servers(
+    fn discovery_contact(
+        &self,
+        session_id: SessionId,
+        connection_id: ConnectionId,
+    ) -> Result<&ContactRecord, DriverError> {
+        let id = self
+            .coordinator
+            .contact_id_for_session(session_id)
+            .ok_or(DriverError::ContactSessionNotFound(session_id))?;
+        let live = self
+            .coordinator
+            .one_to_one_session(session_id)
+            .ok_or(DriverError::ContactSessionNotFound(session_id))?;
+        let contact = self
+            .vault()
+            .ok_or(DriverError::VaultUnavailable)?
+            .snapshot()
+            .contacts
+            .get(id)
+            .ok_or_else(|| DriverError::ContactNotFound(id.clone()))?;
+        let pin = contact
+            .tofu_peer
+            .as_ref()
+            .ok_or(ApplicationCoordinatorError::OfflineRequiresPinnedContact)?;
+        if !self.session_is_open(session_id)
+            || !live.is_ready()
+            || live.active_connection_id() != Some(connection_id)
+            || live.active_peer_destination() != Some(pin.destination_b64.as_str())
+            || live.active_peer_b32() != Some(pin.b32.as_str())
+            || contact.offline.is_none()
+        {
+            return Err(ApplicationCoordinatorError::InvalidDeaddropDiscovery.into());
+        }
+        Ok(contact)
+    }
+
+    fn share_deaddrop_servers(
         &mut self,
         session_id: SessionId,
-    ) -> Result<Vec<String>, DriverError> {
+        connection_id: ConnectionId,
+    ) -> Result<ApplicationOutput, DriverError> {
+        let servers = self
+            .discovery_contact(session_id, connection_id)?
+            .deaddrop_servers
+            .clone();
+        Ok(self
+            .coordinator
+            .share_deaddrop_servers(session_id, connection_id, &servers)?)
+    }
+
+    fn merge_deaddrop_servers(
+        &mut self,
+        session_id: SessionId,
+        connection_id: ConnectionId,
+        servers: Vec<String>,
+    ) -> Result<(), DriverError> {
+        let contact = self.discovery_contact(session_id, connection_id)?;
+        let contact_id = contact.id.clone();
+        let mut merged = contact.deaddrop_servers.clone();
+        let mut truncated = false;
+        for server in servers {
+            if !merged.contains(&server) {
+                if merged.len() == MAX_DEADDROP_SERVERS {
+                    truncated = true;
+                    break;
+                }
+                merged.push(server);
+            }
+        }
+        let changed = merged != contact.deaddrop_servers;
+        if truncated {
+            self.push_failure(
+                Some(session_id),
+                "merge deaddrop servers",
+                DriverError::ContactDeaddropLimit.to_string(),
+            );
+        }
+        if !changed {
+            return Ok(());
+        }
+        let resources = self.resource_of_kind(session_id, ResourceKind::Contact)?;
+        let existing = resources.deaddrop.clone();
+        let client = match &existing {
+            Some(client) => client.clone(),
+            None => {
+                let config = DeaddropConfig::new(
+                    resources.sam.endpoint().clone(),
+                    format!(
+                        "{}_drop_{}_{}",
+                        self.config.sam_session_prefix(),
+                        session_id,
+                        now_epoch_millis()
+                    ),
+                    merged.clone(),
+                )
+                .map_err(|error| DriverError::ContactBootstrap(error.to_string()))?;
+                DeaddropClient::new(config)
+            }
+        };
+        self.vault_mut()?.update(|snapshot| {
+            let contact = snapshot.contacts.get_mut(&contact_id).ok_or_else(|| {
+                StorageError::Validation("contact missing during server discovery".into())
+            })?;
+            contact.deaddrop_servers = merged.clone();
+            contact
+                .deaddrop_stats
+                .retain(|server, _| merged.contains(server));
+            for server in &merged {
+                contact.deaddrop_stats.entry(server.clone()).or_default();
+            }
+            Ok(())
+        })?;
+        if existing.is_none() {
+            self.coordinator
+                .attach_discovered_deaddrop(session_id, connection_id)?;
+            self.resource_mut(session_id)?.deaddrop = Some(client.clone());
+        } else {
+            client
+                .extend_servers(&merged)
+                .map_err(|error| DriverError::ContactBootstrap(error.to_string()))?;
+        }
+        if !client.is_started() {
+            self.start_deaddrop_transport(session_id, client);
+        }
+        Ok(())
+    }
+
+    fn deaddrop_server_plan(
+        &mut self,
+        session_id: SessionId,
+        key: &str,
+        include_replacements: bool,
+    ) -> Result<(commtools_core::DeaddropSelection, Vec<String>), DriverError> {
         let contact_id = self
             .coordinator
             .contact_id_for_session(session_id)
@@ -6674,7 +6915,13 @@ impl ApplicationDriver {
             resources.deaddrop_operation_sequence = sequence.wrapping_add(1);
             sequence
         };
-        Ok(select_deaddrop_servers(&servers, &stats, sequence).operation)
+        let first = select_message_replicas(key, &servers, &stats, sequence);
+        let ranked = if include_replacements {
+            ranked_deaddrop_servers(&servers, &stats)
+        } else {
+            servers
+        };
+        Ok((first, ranked))
     }
 
     fn record_deaddrop_put(
@@ -7882,11 +8129,16 @@ enum Completion {
     OfflineGet {
         session_id: SessionId,
         operation_id: OfflineOperationId,
+        primary: Vec<String>,
         result: Result<GetResult, String>,
     },
     SamShutdown {
         session_id: SessionId,
         result: Result<(), String>,
+    },
+    DeaddropStartupFailed {
+        session_id: SessionId,
+        reason: String,
     },
     DeaddropShutdown {
         session_id: SessionId,
@@ -8053,7 +8305,18 @@ fn build_contact_bootstrap_plan_with_prefix(
         })
         .transpose()?;
 
-    let (offline, staged_offline, deaddrop) = match &contact.offline {
+    let deaddrop = if contact.deaddrop_servers.is_empty() {
+        None
+    } else {
+        let config = DeaddropConfig::new(
+            endpoint,
+            format!("{sam_session_prefix}_{suffix}"),
+            contact.deaddrop_servers.clone(),
+        )
+        .map_err(|error| DriverError::ContactBootstrap(error.to_string()))?;
+        Some(DeaddropClient::new(config))
+    };
+    let (offline, staged_offline) = match &contact.offline {
         Some(persisted) => {
             let identity = contact.identity.as_ref().ok_or_else(|| {
                 DriverError::ContactBootstrap(
@@ -8073,19 +8336,13 @@ fn build_contact_bootstrap_plan_with_prefix(
                 state,
             )
             .map_err(|error| DriverError::ContactBootstrap(error.to_string()))?;
-            if contact.deaddrop_servers.is_empty() {
-                (None, Some(persisted.clone()), None)
+            if deaddrop.is_none() {
+                (None, Some(persisted.clone()))
             } else {
-                let config = DeaddropConfig::new(
-                    endpoint,
-                    format!("{sam_session_prefix}_drop_{suffix}"),
-                    contact.deaddrop_servers.clone(),
-                )
-                .map_err(|error| DriverError::ContactBootstrap(error.to_string()))?;
-                (Some(coordinator), None, Some(DeaddropClient::new(config)))
+                (Some(coordinator), None)
             }
         }
-        None => (None, None, None),
+        None => (None, None),
     };
 
     Ok(ContactBootstrapPlan {
@@ -8406,6 +8663,13 @@ fn translate_rendezvous_event(
             reason,
         },
     }
+}
+
+fn retain_primary_misses(result: &mut GetResult, primary: &[String]) {
+    result.replicas.retain(|replica| {
+        replica.status != commtools_core::GetReplicaStatus::Miss
+            || primary.contains(&replica.server)
+    });
 }
 
 fn translate_offline_event(
@@ -8787,7 +9051,7 @@ pub enum DriverError {
     WrongResourceKind(SessionId),
     #[error("deaddrop resources are missing: {0}")]
     MissingDeaddrop(SessionId),
-    #[error("offline coordinator and deaddrop resources must be attached together")]
+    #[error("offline coordinator or staged enrollment does not match deaddrop resources")]
     OfflineResourceMismatch,
     #[error("SAM runtime is already closing or closed")]
     RuntimeUnavailable,
@@ -8877,6 +9141,8 @@ pub enum DriverError {
 
 #[cfg(test)]
 mod tests {
+    mod deaddrop_recovery;
+
     use super::*;
     use commtools_core::one_to_one::OneToOneConfig;
     use commtools_core::sam::destination_to_b32;
@@ -9469,6 +9735,20 @@ mod tests {
         assert_eq!(summary.deaddrop_profiles[0].address, servers[0]);
         assert_eq!(summary.deaddrop_profiles[0].put_ok, 1);
 
+        let (first, ranked) = driver
+            .deaddrop_server_plan(session_id, "test-key", true)
+            .expect("PUT plan");
+        assert_eq!(ranked, servers);
+        assert_eq!(first.operation.len(), 4);
+        let (get, configured) = driver
+            .deaddrop_server_plan(session_id, "test-key", false)
+            .expect("GET plan");
+        assert_eq!(get.operation, first.active);
+        assert_eq!(
+            get.rotating_get_server("test-key", &configured, 0),
+            first.candidate
+        );
+
         let mut vault = driver.vault.take().expect("take vault");
         vault.lock().expect("lock vault");
         let reopened = repository.unlock(b"test passphrase").expect("reopen vault");
@@ -9476,6 +9756,37 @@ mod tests {
             reopened.snapshot().contacts[&contact_id].deaddrop_stats[&servers[0]].put_ok,
             1
         );
+    }
+
+    #[test]
+    fn supplemental_miss_cannot_turn_primary_timeouts_into_gap_evidence() {
+        use commtools_core::{GetReplicaResult, GetReplicaStatus};
+
+        let replica = |server: &str, status| GetReplicaResult {
+            server: server.into(),
+            status,
+            blob: None,
+            latency_ms: 1,
+            detail: String::new(),
+        };
+        let mut result = GetResult {
+            replicas: vec![
+                replica("primary", GetReplicaStatus::Failed),
+                replica("extra", GetReplicaStatus::Miss),
+            ],
+        };
+        let primary = ["primary".to_string()];
+        retain_primary_misses(&mut result, &primary);
+        assert_eq!(
+            result.replicas,
+            [replica("primary", GetReplicaStatus::Failed)]
+        );
+        result.replicas = vec![
+            replica("primary", GetReplicaStatus::Miss),
+            replica("extra", GetReplicaStatus::Hit),
+        ];
+        retain_primary_misses(&mut result, &primary);
+        assert_eq!(result.replicas.len(), 2);
     }
 
     #[test]
@@ -9510,16 +9821,39 @@ mod tests {
             )
             .expect("open contact");
 
-        let exploratory = driver
-            .deaddrop_operation_servers(session_id)
+        let (exploratory, configured) = driver
+            .deaddrop_server_plan(session_id, "message-1", false)
             .expect("exploratory selection");
-        let ordinary = driver
-            .deaddrop_operation_servers(session_id)
+        let extras = (0..2)
+            .filter_map(|turn| exploratory.rotating_get_server("message-1", &configured, turn))
+            .collect::<Vec<_>>();
+        assert_eq!(extras.len(), 1);
+        let exploratory = exploratory.operation;
+        assert!(!exploratory.contains(&extras[0]));
+        let (ordinary, _) = driver
+            .deaddrop_server_plan(session_id, "message-1", false)
             .expect("ordinary selection");
+        let ordinary = ordinary.operation;
 
-        assert_eq!(exploratory[..3], servers[..3]);
+        assert_eq!(exploratory[..3], ordinary[..]);
         assert_eq!(exploratory.len(), 4);
-        assert_eq!(ordinary, servers[..3]);
+        assert!(!ordinary.contains(&exploratory[3]));
+        assert_eq!(
+            ordinary,
+            select_message_replicas("message-1", &servers, &Default::default(), 1).active
+        );
+        for index in 2..10 {
+            let key = format!("message-{index}");
+            let selected = driver
+                .deaddrop_server_plan(session_id, &key, false)
+                .unwrap()
+                .0
+                .operation;
+            assert_eq!(
+                selected,
+                select_message_replicas(&key, &servers, &Default::default(), index).active
+            );
+        }
     }
 
     #[test]
@@ -9724,7 +10058,12 @@ mod tests {
         assert!(matches!(plan.sam_config.kind(), SamSessionKind::Transient));
         assert!(plan.offline.is_none());
         assert!(plan.staged_offline.is_none());
-        assert!(plan.deaddrop.is_none());
+        let client = plan.deaddrop.expect("unenrolled contact transport");
+        assert_eq!(
+            client.config().servers(),
+            contact.deaddrop_servers.as_slice()
+        );
+        assert!(!client.is_started());
     }
 
     #[test]
@@ -10286,7 +10625,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_and_deaddrop_resources_cannot_be_split() {
+    fn offline_coordinator_requires_deaddrop_resources() {
         let mut driver = ApplicationDriver::with_optional_vault(None);
         let session = OneToOneSession::new(
             OneToOneConfig::new(ALICE_DESTINATION, None).expect("session config"),
@@ -11099,6 +11438,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn closing_unlocked_contact_cancels_background_deaddrop_startup() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = SamEndpoint::new(address.ip().to_string(), address.port()).unwrap();
+        let contact = ContactRecord::new(ContactId::new("warmup").unwrap(), "Warmup").unwrap();
+        let plan = build_contact_bootstrap_plan(&contact, endpoint).unwrap();
+        let client = plan.deaddrop.unwrap();
+        let mut driver = ApplicationDriver::with_optional_vault(None);
+        let session = OneToOneSession::new(OneToOneConfig::new(ALICE_DESTINATION, None).unwrap());
+        let id = driver
+            .open_contact(
+                contact.id,
+                session,
+                None,
+                test_transport(ALICE_DESTINATION),
+                Some(client.clone()),
+            )
+            .unwrap();
+        let (_control, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(driver.coordinator().offline_coordinator(id).is_none());
+        driver.close_session(id).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while driver.has_resources(id) {
+                let event = driver.next_event().await.unwrap();
+                assert!(!matches!(event, ApplicationEvent::OperationFailed { .. }));
+            }
+        })
+        .await
+        .unwrap();
+        assert!(client.is_closed());
+        assert!(!client.is_started());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn manual_close_removes_resources_only_after_sam_shutdown() {
         let mut driver = ApplicationDriver::with_optional_vault(None);
         let contact_id = ContactId::new("close-me").expect("contact id");
@@ -11206,6 +11583,120 @@ mod tests {
         assert!(sender.is_ready());
         assert!(receiver.is_ready());
         (sender, receiver)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discovery_after_either_lock_order_merges_only_the_paired_contacts() {
+        for reverse in [false, true] {
+            let temp = TestDirectory::new("discovery");
+            let repository = test_vault_repository(&temp.path().join("vault"));
+            let mut vault = repository.create(b"test passphrase").unwrap();
+            let (alice, bob) = ready_one_to_one_pair();
+            let first = ContactId::new("alice").unwrap();
+            let second = ContactId::new("bob").unwrap();
+            let other = ContactId::new("other").unwrap();
+            let a = format!("{}.b32.i2p", "a".repeat(52));
+            let b = format!("{}.b32.i2p", "b".repeat(52));
+            let unrelated = ContactRecord::new(other.clone(), "Other").unwrap();
+            let defaults = unrelated.deaddrop_servers.clone();
+            vault
+                .update(|snapshot| {
+                    snapshot.contacts.insert(other.clone(), unrelated);
+                    for (id, dest, server) in [
+                        (&first, ALICE_DESTINATION, &a),
+                        (&second, BOB_DESTINATION, &b),
+                    ] {
+                        let mut contact = ContactRecord::new(id.clone(), id.as_str()).unwrap();
+                        contact.identity = Some(
+                            PersistentIdentity::new(dest, destination_to_b32(dest).unwrap())
+                                .unwrap(),
+                        );
+                        contact.deaddrop_servers = vec![server.clone()];
+                        snapshot.contacts.insert(id.clone(), contact);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint =
+                SamEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+            let mut driver = ApplicationDriver::new(vault);
+            let mut peers = Vec::new();
+            for (id, live, dest) in [
+                (&first, alice, ALICE_DESTINATION),
+                (&second, bob, BOB_DESTINATION),
+            ] {
+                let contact = &driver.vault().unwrap().snapshot().contacts[id];
+                let plan = build_contact_bootstrap_plan(contact, endpoint.clone()).unwrap();
+                let connection = live.active_connection_id().unwrap();
+                let session = driver
+                    .open_contact(id.clone(), live, None, test_transport(dest), plan.deaddrop)
+                    .unwrap();
+                let (send_tx, rx) = mpsc::channel(16);
+                let (priority_send_tx, _priority_rx) = mpsc::channel(1);
+                driver.resource_mut(session).unwrap().connections.insert(
+                    connection,
+                    ManagedConnection {
+                        send_tx,
+                        priority_send_tx,
+                    },
+                );
+                peers.push((session, connection, rx));
+            }
+            if reverse {
+                peers.reverse();
+            }
+            for index in 0..2 {
+                driver.lock_contact_peer(peers[index].0).unwrap();
+                for _ in 0..12 {
+                    let mut sent = false;
+                    for source in 0..2 {
+                        let Ok(SendJob::Sequence { frames, .. }) = peers[source].2.try_recv()
+                        else {
+                            continue;
+                        };
+                        sent = true;
+                        let (session, connection, _) = &peers[1 - source];
+                        for frame in frames {
+                            if index == 0 {
+                                assert_ne!(frame.message_type, MessageType::L);
+                            }
+                            let output = driver
+                                .coordinator
+                                .receive_contact_frame(*session, *connection, frame, 2_000)
+                                .unwrap();
+                            driver.process_output(output).unwrap();
+                        }
+                    }
+                    if !sent {
+                        break;
+                    }
+                }
+                for (session, _, rx) in &mut peers {
+                    assert!(rx.try_recv().is_err());
+                    let id = driver.coordinator.contact_id_for_session(*session).unwrap();
+                    let servers = &driver.vault().unwrap().snapshot().contacts[id].deaddrop_servers;
+                    assert_eq!(servers.len(), index + 1);
+                    assert_eq!(
+                        driver.deaddrop(*session).unwrap().config().servers(),
+                        servers.as_slice()
+                    );
+                }
+            }
+            for (session, _, _) in peers {
+                driver.resource_mut(session).unwrap().connections.clear();
+                driver.deaddrop(session).unwrap().shutdown().await.unwrap();
+            }
+            driver.vault.take().unwrap().lock().unwrap();
+            let reopened = repository.unlock(b"test passphrase").unwrap();
+            for (id, expected) in [
+                (&first, vec![a.clone(), b.clone()]),
+                (&second, vec![b, a]),
+                (&other, defaults),
+            ] {
+                assert_eq!(reopened.snapshot().contacts[id].deaddrop_servers, expected);
+            }
+        }
     }
 
     fn driver_with_closed_send_worker() -> (ApplicationDriver, SessionId, ConnectionId) {
@@ -12300,6 +12791,7 @@ mod tests {
                 accepting: false,
                 incoming_image: InlineImageReceiver::default(),
                 deaddrop_operation_sequence: 0,
+                put_replacement_permit: None,
             },
         );
         let bytes = b"\x89PNG\r\n\x1a\nruntime-owned-image";

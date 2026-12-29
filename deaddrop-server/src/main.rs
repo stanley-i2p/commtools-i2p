@@ -15,7 +15,11 @@ use tokio::net::{
     tcp::{OwnedReadHalf, OwnedWriteHalf},
 };
 use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
+
+#[cfg(test)]
+mod recovery_tests;
 
 const DEFAULT_SAM_ENDPOINT: &str = "127.0.0.1:7656";
 const DEFAULT_DROP_COUNT: usize = 1;
@@ -33,27 +37,50 @@ const MAX_PUTS_PER_WINDOW_PER_DROP: usize = 500;
 const POW_PREFIX: &[u8] = b"POWv1";
 const POW_ZERO_BITS: usize = 20;
 
-const SAM_CONFIG: [(&str, u32); 4] = [
-    ("inbound.length", 2),
-    ("outbound.length", 2),
-    ("inbound.quantity", 2),
-    ("outbound.quantity", 2),
-];
+const DEFAULT_LENGTH: u8 = 2;
+const DEFAULT_QUANTITY: u8 = 3;
+const MAX_LENGTH: u8 = 8;
+const MAX_QUANTITY: u8 = 16;
+
+#[derive(Clone, Copy, Default)]
+struct TunnelOptions {
+    inbound_length: Option<u8>,
+    outbound_length: Option<u8>,
+    inbound_quantity: Option<u8>,
+    outbound_quantity: Option<u8>,
+}
+
+impl TunnelOptions {
+    fn sam_options(self) -> String {
+        format!(
+            "inbound.length={} outbound.length={} inbound.quantity={} outbound.quantity={}",
+            self.inbound_length.unwrap_or(DEFAULT_LENGTH),
+            self.outbound_length.unwrap_or(DEFAULT_LENGTH),
+            self.inbound_quantity.unwrap_or(DEFAULT_QUANTITY),
+            self.outbound_quantity.unwrap_or(DEFAULT_QUANTITY),
+        )
+    }
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct Config {
     sam_endpoint: String,
     drop_count: usize,
+    tunnels: TunnelOptions,
 }
 
 impl Config {
     fn from_args() -> Result<Option<Self>, String> {
+        Self::parse(std::env::args().skip(1))
+    }
+
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
         let mut sam_endpoint = DEFAULT_SAM_ENDPOINT.to_string();
         let mut drop_count = DEFAULT_DROP_COUNT;
         let mut sam_seen = false;
         let mut drops_seen = false;
-        let mut args = std::env::args().skip(1);
+        let mut tunnels = TunnelOptions::default();
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -99,7 +126,27 @@ impl Config {
                         drop_count = parse_drop_count(value)?;
                         drops_seen = true;
                     } else {
-                        return Err(format!("unknown option: {arg}"));
+                        let (flag, inline) = match arg.split_once('=') {
+                            Some((flag, value)) => (flag, Some(value)),
+                            None => (arg.as_str(), None),
+                        };
+                        let (slot, max) = match flag {
+                            "--inbound-length" => (&mut tunnels.inbound_length, MAX_LENGTH),
+                            "--outbound-length" => (&mut tunnels.outbound_length, MAX_LENGTH),
+                            "--inbound-quantity" => (&mut tunnels.inbound_quantity, MAX_QUANTITY),
+                            "--outbound-quantity" => (&mut tunnels.outbound_quantity, MAX_QUANTITY),
+                            _ => return Err(format!("unknown option: {arg}")),
+                        };
+                        if slot.is_some() {
+                            return Err(format!("{flag} may only be specified once"));
+                        }
+                        let value = inline
+                            .map(str::to_owned)
+                            .or_else(|| args.next())
+                            .and_then(|v| v.parse::<u8>().ok())
+                            .filter(|v| (1..=max).contains(v))
+                            .ok_or_else(|| format!("{flag} must be an integer from 1 to {max}"))?;
+                        *slot = Some(value);
                     }
                 }
             }
@@ -108,6 +155,7 @@ impl Config {
         Ok(Some(Self {
             sam_endpoint,
             drop_count,
+            tunnels,
         }))
     }
 }
@@ -165,6 +213,10 @@ fn print_help() {
          Options:\n\
            --sam <HOST:PORT>  SAM endpoint [default: {sam}]\n\
            --drops <COUNT>    Persistent drop identities to host [default: {drops}; max: {max}]\n\
+           --inbound-length <HOPS>      Inbound hops [default: {DEFAULT_LENGTH}; range: 1..={MAX_LENGTH}]\n\
+           --outbound-length <HOPS>     Outbound hops [default: {DEFAULT_LENGTH}; range: 1..={MAX_LENGTH}]\n\
+           --inbound-quantity <COUNT>   Inbound tunnels per drop [default: {DEFAULT_QUANTITY}; range: 1..={MAX_QUANTITY}]\n\
+           --outbound-quantity <COUNT>  Outbound tunnels per drop [default: {DEFAULT_QUANTITY}; range: 1..={MAX_QUANTITY}]\n\
            -h, --help         Show this help\n\
            -V, --version      Show version",
         version = env!("CARGO_PKG_VERSION"),
@@ -249,10 +301,11 @@ impl Shutdown {
     }
 
     async fn wait(&self) {
+        let notified = self.notify.notified();
         if self.is_set() {
             return;
         }
-        self.notify.notified().await;
+        notified.await;
     }
 }
 
@@ -682,192 +735,266 @@ async fn handle_client(
     let _ = writer.shutdown().await;
 }
 
-async fn handle_client_limited(
-    drop_name: String,
-    state: ServerState,
-    reader: BufReader<OwnedReadHalf>,
-    mut writer: OwnedWriteHalf,
-) {
-    let Some(sem) = state.semaphore(&drop_name) else {
-        eprintln!("[{}] missing semaphore", drop_name);
-        let _ = writer.shutdown().await;
-        return;
-    };
+type SamSocket = (BufReader<OwnedReadHalf>, OwnedWriteHalf);
 
-    let Ok(_permit) = sem.try_acquire_owned() else {
-        println!(
-            "[{}] connection rejected: too many active clients",
-            drop_name
-        );
-        let _ = write_all_with_timeout(&mut writer, b"ERR\n").await;
-        let _ = flush_with_timeout(&mut writer).await;
-        let _ = writer.shutdown().await;
-        return;
-    };
+const SAM_TIMEOUT: Duration = Duration::from_secs(15);
+const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
+const PROBE_INTERVAL: Duration = Duration::from_secs(30);
+const RETRY_SECONDS: [u64; 5] = [5, 10, 20, 30, 60];
 
-    handle_client(&drop_name, state, reader, writer).await;
+async fn sam_request(socket: &mut SamSocket, command: &str, expected: &str) -> io::Result<String> {
+    socket.1.write_all(command.as_bytes()).await?;
+    let mut line = String::new();
+    (&mut socket.0).take(16384).read_line(&mut line).await?;
+    if !line.ends_with('\n') || !line.starts_with(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing or invalid SAM reply",
+        ));
+    }
+    let result = line
+        .split_ascii_whitespace()
+        .find_map(|v| v.strip_prefix("RESULT="));
+    match result {
+        Some("OK") => Ok(line),
+        Some("INVALID_ID") => Err(io::Error::new(io::ErrorKind::NotFound, "SAM session lost")),
+        Some("DUPLICATED_ID" | "DUPLICATED_DEST") => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "SAM identity still in use",
+        )),
+        _ => Err(io::Error::other(format!(
+            "SAM rejected {}",
+            expected.trim()
+        ))),
+    }
+}
+
+async fn sam_connect(endpoint: &str) -> io::Result<SamSocket> {
+    let (reader, writer) = TcpStream::connect(endpoint).await?.into_split();
+    let mut socket = (BufReader::new(reader), writer);
+    sam_request(
+        &mut socket,
+        "HELLO VERSION MIN=3.0 MAX=3.2\n",
+        "HELLO REPLY ",
+    )
+    .await?;
+    Ok(socket)
 }
 
 async fn create_session(
     name: &str,
-    keyfile: &Path,
-    sam_endpoint: &str,
-) -> io::Result<TcpStream> {
-    let mut stream = TcpStream::connect(sam_endpoint).await?;
-
-    // HELLO
-    stream.write_all(b"HELLO VERSION MIN=3.0 MAX=3.2\n").await?;
-    stream.flush().await?;
-
-    let hello_resp = {
-        let mut reader = BufReader::new(&mut stream);
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "SAM did not respond to HELLO",
-            ));
-        }
-        line
-    };
-
-    println!("[{}] HELLO: {}", name, hello_resp.trim());
-
-    // Load or create destination
-    let dest = match fs::read_to_string(keyfile).await {
-        Ok(s) => s.trim().to_string(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "TRANSIENT".to_string(),
-        Err(e) => return Err(e),
-    };
-
-    // SESSION CREATE
-    let options_str = SAM_CONFIG
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let cmd = format!(
-        "SESSION CREATE STYLE=STREAM ID={} DESTINATION={} SIGNATURE_TYPE=7 OPTION {}\n",
-        name, dest, options_str
+    dest: &str,
+    endpoint: &str,
+    options: &str,
+) -> io::Result<(SamSocket, String)> {
+    let mut socket = timeout(SAM_TIMEOUT, sam_connect(endpoint)).await??;
+    let command = format!(
+        "SESSION CREATE STYLE=STREAM ID={name} DESTINATION={dest} SIGNATURE_TYPE=7 OPTION {options}\n"
     );
-
-    stream.write_all(cmd.as_bytes()).await?;
-    stream.flush().await?;
-
-    let resp_str = {
-        let mut reader = BufReader::new(&mut stream);
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "SAM did not respond to SESSION CREATE",
-            ));
-        }
-        line.trim().to_string()
+    let reply = timeout(
+        SESSION_TIMEOUT,
+        sam_request(&mut socket, &command, "SESSION STATUS "),
+    )
+    .await??;
+    let identity = if dest == "TRANSIENT" {
+        reply
+            .split_ascii_whitespace()
+            .find_map(|v| v.strip_prefix("DESTINATION="))
+            .filter(|v| !v.is_empty() && *v != "TRANSIENT")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing SAM identity"))?
+    } else {
+        dest
     };
-
-    println!("[{}] {}", name, resp_str);
-
-    if !resp_str.contains("RESULT=OK") {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("Failed to create session: {}", resp_str),
-        ));
-    }
-
-    if let Some(dest_b64) = extract_destination(&resp_str) {
-        if let Some(parent) = keyfile.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-        fs::write(keyfile, dest_b64).await?;
-    }
-
-    Ok(stream)
+    Ok((socket, identity.to_owned()))
 }
 
-fn extract_destination(resp: &str) -> Option<&str> {
-    for part in resp.split_whitespace() {
-        if let Some(rest) = part.strip_prefix("DESTINATION=") {
-            return Some(rest);
+async fn save_new_identity(path: &Path, identity: &str) -> io::Result<()> {
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&tmp).await?;
+    let result = async {
+        file.write_all(identity.as_bytes()).await?;
+        file.sync_all().await?;
+        drop(file);
+        fs::hard_link(&tmp, path).await
+    }
+    .await;
+    let _ = fs::remove_file(tmp).await;
+    result
+}
+
+async fn monitor_session(
+    mut socket: SamSocket,
+    interval: Duration,
+    deadline: Duration,
+) -> io::Result<()> {
+    loop {
+        let mut byte = [0u8; 1];
+        tokio::select! {
+            res = socket.0.read(&mut byte) => {
+                res?;
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "SAM control connection closed or unexpected data"));
+            }
+            _ = sleep(interval) => {}
+        }
+        let reply = timeout(
+            deadline,
+            sam_request(&mut socket, "NAMING LOOKUP NAME=ME\n", "NAMING REPLY "),
+        )
+        .await??;
+        if !reply
+            .split_ascii_whitespace()
+            .any(|v| v.starts_with("VALUE=") && v.len() > 6)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing SAM lookup value",
+            ));
         }
     }
-    None
 }
 
 async fn accept_loop(
+    name: &str,
+    state: &ServerState,
+    endpoint: &str,
+    clients: &mut JoinSet<()>,
+) -> io::Result<()> {
+    let slots = state
+        .semaphore(name)
+        .ok_or_else(|| io::Error::other("missing drop semaphore"))?;
+    let mut failures = 0;
+    loop {
+        while clients.try_join_next().is_some() {}
+        let accept = async {
+            let mut socket = sam_connect(endpoint).await?;
+            let cmd = format!("STREAM ACCEPT ID={name}\n");
+            sam_request(&mut socket, &cmd, "STREAM STATUS ").await?;
+            Ok::<_, io::Error>(socket)
+        };
+        let result = timeout(SAM_TIMEOUT, accept).await?;
+        let (mut reader, mut writer) = match result {
+            Ok(socket) => socket,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || failures >= 2 => return Err(e),
+            Err(e) => {
+                failures += 1;
+                eprintln!("[{name}] SAM accept error: {e}");
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let incoming = {
+            let peer = read_line_from_half(&mut reader);
+            tokio::pin!(peer);
+            loop {
+                tokio::select! {
+                    line = &mut peer => break line,
+                    _ = clients.join_next(), if !clients.is_empty() => {}
+                }
+            }
+        };
+        match incoming {
+            Ok(Some(_)) => {
+                failures = 0;
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    let _ = timeout(Duration::from_millis(250), writer.write_all(b"ERR\n")).await;
+                    continue;
+                };
+                let drop_name = name.to_owned();
+                let client_state = state.clone();
+                clients.spawn(async move {
+                    let _permit = permit;
+                    handle_client(&drop_name, client_state, reader, writer).await;
+                });
+            }
+            _ if failures >= 2 => {
+                return Err(io::Error::other("SAM repeatedly closed accept stream"));
+            }
+            _ => {
+                failures += 1;
+                sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+async fn supervise_drop(
     name: String,
+    keyfile: PathBuf,
+    endpoint: String,
+    tunnels: TunnelOptions,
     state: ServerState,
     shutdown: Shutdown,
-    sam_endpoint: String,
-) {
-    while !shutdown.is_set() {
-        let res: io::Result<()> = async {
-            let stream = TcpStream::connect(sam_endpoint.as_str()).await?;
-            let (read_half, mut write_half) = stream.into_split();
-            let mut reader = BufReader::new(read_half);
-
-            write_half
-                .write_all(b"HELLO VERSION MIN=3.0 MAX=3.2\n")
-                .await?;
-            write_half.flush().await?;
-            let _ = read_line_from_half(&mut reader).await?;
-
-            let accept_cmd = format!("STREAM ACCEPT ID={}\n", name);
-            write_half.write_all(accept_cmd.as_bytes()).await?;
-            write_half.flush().await?;
-
-            let resp = match read_line_from_half(&mut reader).await? {
-                Some(v) => v,
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "SAM closed during ACCEPT",
-                    ));
-                }
-            };
-
-            if !resp.contains("RESULT=OK") {
-                println!("[{}] ACCEPT failed: {}", name, resp.trim());
-                return Ok(());
+    delays: &[u64; 5],
+) -> io::Result<()> {
+    let mut identity = match fs::read_to_string(&keyfile).await {
+        Ok(value) => {
+            let dest = value.trim();
+            if dest.is_empty() || dest == "TRANSIENT" || dest.contains(char::is_whitespace) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("[{name}] invalid identity file"),
+                ));
             }
-
-            //println!("[{}] waiting...", name); Debug messages
-
-            let _dest_line = match read_line_from_half(&mut reader).await? {
-                Some(v) => v,
-                None => {
-                    println!("[{}] incoming stream closed before peer destination", name);
-                    return Ok(());
+            dest.to_owned()
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "TRANSIENT".to_owned(),
+        Err(e) => return Err(e),
+    };
+    let options = tunnels.sam_options();
+    let mut attempt = 0;
+    loop {
+        let session = tokio::select! {
+            biased;
+            _ = shutdown.wait() => return Ok(()),
+            result = create_session(&name, &identity, &endpoint, &options) => result,
+        };
+        let error = match session {
+            Err(e) => e,
+            Ok((socket, dest)) => {
+                if identity == "TRANSIENT" {
+                    save_new_identity(&keyfile, &dest).await?;
+                    identity = dest;
                 }
-            };
-
-            //let bytes = dest_line.as_bytes();
-            //let preview_len = bytes.len().min(60);
-            //println!("[{}] incoming from: {:?}", name, &bytes[..preview_len]);
-
-            tokio::spawn(handle_client_limited(
-                name.clone(),
-                state.clone(),
-                reader,
-                write_half,
-            ));
-            Ok(())
-        }
-        .await;
-
-        if shutdown.is_set() {
-            break;
-        }
-
-        if let Err(e) = res {
-            eprintln!("[{}] accept error: {}", name, e);
-        }
-
-        if !shutdown.is_set() {
-            sleep(Duration::from_secs(1)).await;
+                println!("[{name}] SAM session established");
+                let started = Instant::now();
+                let mut clients = JoinSet::new();
+                let result = tokio::select! {
+                    biased;
+                    _ = shutdown.wait() => Ok(()),
+                    result = monitor_session(socket, PROBE_INTERVAL, SAM_TIMEOUT) => result,
+                    result = accept_loop(&name, &state, &endpoint, &mut clients) => result,
+                };
+                if started.elapsed() >= PROBE_INTERVAL {
+                    attempt = 0;
+                }
+                if timeout(Duration::from_secs(5), async {
+                    while clients.join_next().await.is_some() {}
+                })
+                .await
+                .is_err()
+                {
+                    clients.shutdown().await;
+                }
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e,
+                }
+            }
+        };
+        let delay = delays[attempt];
+        attempt = (attempt + 1).min(delays.len() - 1);
+        eprintln!("[{name}] {error}; retrying SAM in {delay}s");
+        tokio::select! {
+            _ = shutdown.wait() => return Ok(()),
+            _ = sleep(Duration::from_secs(delay)) => {}
         }
     }
 }
@@ -930,51 +1057,33 @@ async fn main() -> io::Result<()> {
         signal_task(signal_shutdown).await;
     });
 
-    let mut tasks = Vec::new();
-    let mut session_conns = Vec::new();
-
-    for i in 0..config.drop_count {
-        let name = format!("drop_{}", i);
-        let keyfile = identity_dir().join(format!("{}.dat", name));
-
-        let session_stream = create_session(&name, &keyfile, &config.sam_endpoint).await?;
-        session_conns.push(session_stream);
-
-        let s = shutdown.clone();
-        let loop_state = state.clone();
-        let sam_endpoint = config.sam_endpoint.clone();
-        let task = tokio::spawn(async move {
-            accept_loop(name, loop_state, s, sam_endpoint).await;
-        });
-        tasks.push(task);
-    }
-
-    {
-        let s = shutdown.clone();
-        let drop_count = config.drop_count;
-        tasks.push(tokio::spawn(async move {
-            gc_loop(drop_count, s).await;
-        }));
-    }
-
     println!("[INFO] SAM endpoint: {}", config.sam_endpoint);
-    println!("[INFO] Started {} drop identities", config.drop_count);
-
-    shutdown.wait().await;
-
-    println!("[INFO] Shutting down accept loops...");
-
-    for t in tasks {
-        t.abort();
-        let _ = t.await;
+    println!("[INFO] Tunnels per drop: {}", config.tunnels.sam_options());
+    let mut workers = JoinSet::new();
+    for i in 0..config.drop_count {
+        let name = format!("drop_{i}");
+        let keyfile = identity_dir().join(format!("{name}.dat"));
+        workers.spawn(supervise_drop(
+            name,
+            keyfile,
+            config.sam_endpoint.clone(),
+            config.tunnels,
+            state.clone(),
+            shutdown.clone(),
+            &RETRY_SECONDS,
+        ));
     }
 
-    println!("[INFO] Closing SAM sessions...");
-
-    for mut stream in session_conns {
-        let _ = stream.shutdown().await;
+    let gc = tokio::spawn(gc_loop(config.drop_count, shutdown.clone()));
+    let mut result = Ok(());
+    while let Some(worker) = workers.join_next().await {
+        if let Err(e) = worker.map_err(io::Error::other).and_then(|r| r) {
+            shutdown.trigger();
+            result = Err(e);
+        }
     }
-
+    gc.abort();
+    let _ = gc.await;
     println!("[INFO] Shutdown complete");
-    Ok(())
+    result
 }

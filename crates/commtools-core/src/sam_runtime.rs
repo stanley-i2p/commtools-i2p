@@ -149,13 +149,22 @@ impl SamRuntime {
     pub(crate) async fn connect_byte_stream(
         &self,
         destination: &str,
+        deadline: tokio::time::Instant,
     ) -> Result<SamByteStream, SamError> {
         let (cancellation, _operation) = self.begin_operation()?;
-        let parts = self
-            .inner
-            .client
-            .stream_connect(destination, &cancellation)
-            .await?;
+        let connect = self.inner.client.stream_connect(destination, &cancellation);
+        tokio::pin!(connect);
+        let parts = match tokio::time::timeout_at(deadline, &mut connect).await {
+            Ok(result) => result?,
+            Err(_) => {
+                cancellation.cancel();
+                let _ = timeout(OPERATION_SHUTDOWN_GRACE, &mut connect).await;
+                return Err(SamError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "SAM byte stream connection timed out",
+                )));
+            }
+        };
         let stream = SamByteStream::new(parts);
         if !self.register_byte_if_open(&stream) {
             let _ = stream.close().await;

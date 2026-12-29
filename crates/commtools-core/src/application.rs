@@ -18,7 +18,7 @@ use crate::rendezvous::{
     AUTH_SIGNAL_PREFIX, IssuedAccess, OutgoingAccess, PendingRequest, RendezvousError,
     answer_request, generate_request, make_auth_signal, open_response, verify_auth_signal,
 };
-use crate::storage::{GroupMemberRecord, PersistedOfflineState};
+use crate::storage::{GroupMemberRecord, MAX_DEADDROP_SERVERS, PersistedOfflineState};
 use rand_core::{OsRng, RngCore};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -27,6 +27,9 @@ use thiserror::Error;
 const INTERNAL_MESSAGE_ID_START: u64 = 1 << 63;
 const OFFLINE_SHARED_SECRET_BYTES: usize = 32;
 const OFFLINE_SECRET_REQUEST_SIGNAL: &str = "__SIGNAL__:OFFLINE_SECRET_REQUEST";
+const DISCOVERY_READY: &[u8] = b"commtools:deaddrop:ready:1";
+const DISCOVERY_LIST: &[u8] = b"commtools:deaddrop:servers:1\n";
+const MAX_DISCOVERY_BYTES: usize = 128 + 64 * MAX_DEADDROP_SERVERS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplicationPhase {
@@ -69,6 +72,15 @@ pub enum ApplicationAction {
     Offline {
         session_id: SessionId,
         action: OfflineCoordinatorAction,
+    },
+    ShareDeaddropServers {
+        session_id: SessionId,
+        connection_id: ConnectionId,
+    },
+    MergeDeaddropServers {
+        session_id: SessionId,
+        connection_id: ConnectionId,
+        servers: Vec<String>,
     },
     PersistContactOffline {
         session_id: SessionId,
@@ -270,6 +282,7 @@ impl SessionLifecycle {
 }
 
 struct OneToOneRuntime {
+    discovery: Option<(ConnectionId, DiscoveryPhase)>,
     key: ManagedSessionKey,
     session: OneToOneSession,
     offline: Option<OfflineCoordinator>,
@@ -280,7 +293,33 @@ struct OneToOneRuntime {
     lifecycle: SessionLifecycle,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiscoveryPhase {
+    AwaitReady,
+    AwaitList,
+    SendList,
+    Complete,
+}
+
 impl OneToOneRuntime {
+    fn discovery_phase(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<DiscoveryPhase, ApplicationCoordinatorError> {
+        self.contact_id()?;
+        ensure_session_open(&self.lifecycle)?;
+        validate_ready_pinned_contact(&self.session)?;
+        if self.session.active_connection_id() != Some(connection_id)
+            || contact_offline_secret(self).is_none()
+        {
+            return Err(ApplicationCoordinatorError::InvalidDeaddropDiscovery);
+        }
+        self.discovery
+            .filter(|(id, _)| *id == connection_id)
+            .map(|(_, phase)| phase)
+            .ok_or(ApplicationCoordinatorError::InvalidDeaddropDiscovery)
+    }
+
     fn contact_id(&self) -> Result<&ContactId, ApplicationCoordinatorError> {
         match &self.key {
             ManagedSessionKey::Contact(contact_id) => Ok(contact_id),
@@ -299,6 +338,7 @@ struct ContactRendezvousState {
 
 #[derive(Clone)]
 struct PendingOfflineEnrollment {
+    connection_id: ConnectionId,
     state: PersistedOfflineState,
     send_after_persist: bool,
 }
@@ -466,6 +506,27 @@ impl ApplicationCoordinator {
         offline: Option<OfflineCoordinator>,
         staged_offline: Option<PersistedOfflineState>,
     ) -> Result<ApplicationOutput, ApplicationCoordinatorError> {
+        let has_deaddrop = offline.is_some();
+        self.register_contact(contact_id, session, offline, staged_offline, has_deaddrop)
+    }
+
+    pub fn open_contact_with_deaddrop(
+        &mut self,
+        contact_id: ContactId,
+        session: OneToOneSession,
+        offline: Option<OfflineCoordinator>,
+    ) -> Result<ApplicationOutput, ApplicationCoordinatorError> {
+        self.register_contact(contact_id, session, offline, None, true)
+    }
+
+    fn register_contact(
+        &mut self,
+        contact_id: ContactId,
+        session: OneToOneSession,
+        offline: Option<OfflineCoordinator>,
+        staged_offline: Option<PersistedOfflineState>,
+        has_deaddrop: bool,
+    ) -> Result<ApplicationOutput, ApplicationCoordinatorError> {
         self.ensure_running()?;
         if self.contacts.contains_key(&contact_id) {
             return Err(ApplicationCoordinatorError::ContactAlreadyOpen(contact_id));
@@ -477,15 +538,15 @@ impl ApplicationCoordinator {
             validate_offline_binding(&session, offline)?;
         }
         if let Some(staged) = &staged_offline {
-            validate_staged_offline_binding(&session, staged)?;
+            restore_contact_offline(&session, staged)?;
         }
         let session_id = self.allocate_session_id()?;
-        let has_deaddrop = offline.is_some();
         self.contacts.insert(contact_id.clone(), session_id);
         self.sessions.insert(
             session_id,
             ManagedSession::OneToOne(OneToOneRuntime {
                 key: ManagedSessionKey::Contact(contact_id.clone()),
+                discovery: None,
                 session,
                 offline,
                 staged_offline,
@@ -524,6 +585,7 @@ impl ApplicationCoordinator {
             session_id,
             ManagedSession::OneToOne(OneToOneRuntime {
                 key: ManagedSessionKey::Transient(transient_id.clone()),
+                discovery: None,
                 session,
                 offline: None,
                 staged_offline: None,
@@ -1197,7 +1259,15 @@ impl ApplicationCoordinator {
                         enrollment_id,
                     ))?;
                 let shared_secret = *pending.state.shared_secret.expose_secret();
-                self.contact_mut(session_id)?.staged_offline = Some(pending.state);
+                let runtime = self.contact_mut(session_id)?;
+                if runtime.lifecycle.phase == ManagedSessionPhase::Open
+                    && !runtime.lifecycle.deaddrop_shutdown_complete
+                {
+                    runtime.offline =
+                        Some(restore_contact_offline(&runtime.session, &pending.state)?);
+                } else {
+                    runtime.staged_offline = Some(pending.state);
+                }
                 let mut completed = ApplicationOutput {
                     actions: Vec::new(),
                     events: vec![ApplicationEvent::OfflineEnrollmentPersisted {
@@ -1214,6 +1284,13 @@ impl ApplicationCoordinator {
                         enrollment_id,
                         shared_secret,
                     )?);
+                } else if !pending.send_after_persist
+                    && self.contact(session_id)?.lifecycle.phase == ManagedSessionPhase::Open
+                    && self.contact(session_id)?.session.is_ready()
+                    && self.contact(session_id)?.session.active_connection_id()
+                        == Some(pending.connection_id)
+                {
+                    completed.merge(self.confirm_deaddrop_enrollment(session_id)?);
                 }
                 completed
             }
@@ -1395,6 +1472,12 @@ impl ApplicationCoordinator {
                 runtime.lifecycle.closing_connections =
                     one_to_one_close_connections(&chat_output.actions);
                 output.merge(wrap_one_to_one_output(session_id, chat_output));
+                if runtime.offline.is_none() && !runtime.lifecycle.deaddrop_shutdown_complete {
+                    output.actions.push(ApplicationAction::Offline {
+                        session_id,
+                        action: OfflineCoordinatorAction::ShutdownDeaddrop,
+                    });
+                }
                 runtime
                     .offline
                     .as_mut()
@@ -1497,11 +1580,17 @@ impl ApplicationCoordinator {
             Ok(()) => {
                 let offline_output = {
                     let runtime = self.contact_mut(session_id)?;
-                    let offline = runtime
+                    if runtime.lifecycle.phase != ManagedSessionPhase::Closing
+                        || runtime.lifecycle.deaddrop_shutdown_complete
+                    {
+                        return Err(ApplicationCoordinatorError::DeaddropShutdownNotRequired);
+                    }
+                    let offline_output = runtime
                         .offline
                         .as_mut()
-                        .ok_or(ApplicationCoordinatorError::OfflineUnavailable)?;
-                    let offline_output = offline.shutdown_completed()?;
+                        .map(OfflineCoordinator::shutdown_completed)
+                        .transpose()?
+                        .unwrap_or_default();
                     runtime.lifecycle.deaddrop_shutdown_complete = true;
                     offline_output
                 };
@@ -1524,7 +1613,6 @@ impl ApplicationCoordinator {
         let runtime = self.contact(session_id)?;
         if runtime.lifecycle.phase != ManagedSessionPhase::Closing
             || runtime.lifecycle.deaddrop_shutdown_complete
-            || runtime.offline.is_none()
         {
             return Err(ApplicationCoordinatorError::DeaddropShutdownNotRequired);
         }
@@ -1643,9 +1731,17 @@ impl ApplicationCoordinator {
             .iter()
             .any(|event| matches!(event, OneToOneEvent::SecureSessionReady { .. }));
         let mut index_frames = Vec::new();
+        let mut discovery_frames = Vec::new();
         let mut enrollment_frames = Vec::new();
         let mut enrollment_requested = false;
         source.events.retain(|event| match event {
+            OneToOneEvent::ApplicationFrame {
+                connection_id,
+                frame,
+            } if frame.message_type == MessageType::L => {
+                discovery_frames.push((*connection_id, frame.clone()));
+                false
+            }
             OneToOneEvent::ApplicationFrame { frame, .. }
                 if frame.message_type == MessageType::I =>
             {
@@ -1669,6 +1765,7 @@ impl ApplicationCoordinator {
         let mut output = wrap_one_to_one_output(session_id, source);
 
         for (connection_id, peer_b32) in ready_connections {
+            self.contact_mut(session_id)?.discovery = None;
             output.events.extend(self.complete_contact_rendezvous(
                 session_id,
                 connection_id,
@@ -1682,6 +1779,17 @@ impl ApplicationCoordinator {
                 Err(error) => output.events.push(ApplicationEvent::OperationFailed {
                     session_id: Some(session_id),
                     operation: "receive offline enrollment",
+                    reason: error.to_string(),
+                }),
+            }
+        }
+
+        for (connection_id, frame) in discovery_frames {
+            match self.receive_deaddrop_discovery(session_id, connection_id, &frame) {
+                Ok(discovery) => output.merge(discovery),
+                Err(error) => output.events.push(ApplicationEvent::OperationFailed {
+                    session_id: Some(session_id),
+                    operation: "receive deaddrop server discovery",
                     reason: error.to_string(),
                 }),
             }
@@ -1923,6 +2031,125 @@ impl ApplicationCoordinator {
         Ok(())
     }
 
+    fn confirm_deaddrop_enrollment(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<ApplicationOutput, ApplicationCoordinatorError> {
+        let runtime = self.contact(session_id)?;
+        validate_ready_pinned_contact(&runtime.session)?;
+        let connection_id = runtime
+            .session
+            .active_connection_id()
+            .ok_or(ApplicationCoordinatorError::ContactNotReady)?;
+        if runtime.discovery.is_some_and(|(id, _)| id == connection_id) {
+            return Ok(ApplicationOutput::default());
+        }
+        let message_id = self.allocate_internal_message_id()?;
+        let output =
+            self.send_contact_frame(session_id, MessageType::L, message_id, DISCOVERY_READY)?;
+        self.contact_mut(session_id)?.discovery = Some((connection_id, DiscoveryPhase::AwaitList));
+        Ok(output)
+    }
+
+    fn receive_deaddrop_discovery(
+        &mut self,
+        session_id: SessionId,
+        connection_id: ConnectionId,
+        frame: &Frame,
+    ) -> Result<ApplicationOutput, ApplicationCoordinatorError> {
+        let runtime = self.contact_mut(session_id)?;
+        let phase = runtime.discovery_phase(connection_id)?;
+        if phase == DiscoveryPhase::Complete {
+            return Ok(ApplicationOutput::default());
+        }
+        if frame.payload.len() > MAX_DISCOVERY_BYTES {
+            return Err(ApplicationCoordinatorError::InvalidDeaddropDiscovery);
+        }
+        let opened = runtime.session.open_application_frame(frame)?;
+        let mut output = ApplicationOutput::default();
+        let authority = local_is_offline_secret_authority(&runtime.session)?;
+        if authority && phase == DiscoveryPhase::AwaitReady && opened.payload == DISCOVERY_READY {
+            runtime.discovery = Some((connection_id, DiscoveryPhase::SendList));
+            output
+                .actions
+                .push(ApplicationAction::ShareDeaddropServers {
+                    session_id,
+                    connection_id,
+                });
+        } else if phase == DiscoveryPhase::AwaitList {
+            let servers = parse_deaddrop_servers(&opened.payload)?;
+            if authority {
+                runtime.discovery = Some((connection_id, DiscoveryPhase::Complete));
+            } else {
+                runtime.discovery = Some((connection_id, DiscoveryPhase::SendList));
+                output
+                    .actions
+                    .push(ApplicationAction::ShareDeaddropServers {
+                        session_id,
+                        connection_id,
+                    });
+            }
+            output
+                .actions
+                .push(ApplicationAction::MergeDeaddropServers {
+                    session_id,
+                    connection_id,
+                    servers,
+                });
+        } else {
+            return Err(ApplicationCoordinatorError::InvalidDeaddropDiscovery);
+        }
+        Ok(output)
+    }
+
+    pub fn share_deaddrop_servers(
+        &mut self,
+        session_id: SessionId,
+        connection_id: ConnectionId,
+        servers: &[String],
+    ) -> Result<ApplicationOutput, ApplicationCoordinatorError> {
+        let runtime = self.contact(session_id)?;
+        if runtime.discovery_phase(connection_id)? != DiscoveryPhase::SendList {
+            return Err(ApplicationCoordinatorError::InvalidDeaddropDiscovery);
+        }
+        let authority = local_is_offline_secret_authority(&runtime.session)?;
+        let mut payload = DISCOVERY_LIST.to_vec();
+        payload.extend_from_slice(servers.join("\n").as_bytes());
+        if parse_deaddrop_servers(&payload)?.as_slice() != servers {
+            return Err(ApplicationCoordinatorError::InvalidDeaddropDiscovery);
+        }
+        let message_id = self.allocate_internal_message_id()?;
+        let output = self.send_contact_frame(session_id, MessageType::L, message_id, &payload)?;
+        let phase = if authority {
+            DiscoveryPhase::AwaitList
+        } else {
+            DiscoveryPhase::Complete
+        };
+        self.contact_mut(session_id)?.discovery = Some((connection_id, phase));
+        Ok(output)
+    }
+
+    pub fn attach_discovered_deaddrop(
+        &mut self,
+        session_id: SessionId,
+        connection_id: ConnectionId,
+    ) -> Result<(), ApplicationCoordinatorError> {
+        let runtime = self.contact_mut(session_id)?;
+        if runtime.discovery_phase(connection_id)? != DiscoveryPhase::Complete
+            || !runtime.lifecycle.deaddrop_shutdown_complete
+        {
+            return Err(ApplicationCoordinatorError::InvalidDeaddropDiscovery);
+        }
+        let state = runtime
+            .staged_offline
+            .as_ref()
+            .ok_or(ApplicationCoordinatorError::OfflineUnavailable)?;
+        runtime.offline = Some(restore_contact_offline(&runtime.session, state)?);
+        runtime.staged_offline = None;
+        runtime.lifecycle.deaddrop_shutdown_complete = false;
+        Ok(())
+    }
+
     fn receive_contact_offline_secret(
         &mut self,
         session_id: SessionId,
@@ -1950,7 +2177,7 @@ impl ApplicationCoordinator {
         let runtime = self.contact(session_id)?;
         if let Some(existing) = contact_offline_secret(runtime) {
             return if existing == shared_secret {
-                Ok(ApplicationOutput::default())
+                self.confirm_deaddrop_enrollment(session_id)
             } else {
                 Err(ApplicationCoordinatorError::OfflineEnrollmentReplacement)
             };
@@ -1977,9 +2204,14 @@ impl ApplicationCoordinator {
         let enrollment_id = self.allocate_internal_message_id()?;
         let runtime = self.contact_mut(session_id)?;
         let contact_id = runtime.contact_id()?.clone();
+        let connection_id = runtime
+            .session
+            .active_connection_id()
+            .ok_or(ApplicationCoordinatorError::ContactNotReady)?;
         runtime.pending_offline_enrollment.insert(
             enrollment_id,
             PendingOfflineEnrollment {
+                connection_id,
                 state: state.clone(),
                 send_after_persist,
             },
@@ -2021,6 +2253,10 @@ impl ApplicationCoordinator {
             runtime
                 .session
                 .seal_application_frame(MessageType::X, message_id, &shared_secret)?;
+        if !runtime.discovery.is_some_and(|(id, _)| id == connection_id) {
+            self.contact_mut(session_id)?.discovery =
+                Some((connection_id, DiscoveryPhase::AwaitReady));
+        }
         Ok(ApplicationOutput {
             actions: vec![ApplicationAction::OneToOne {
                 session_id,
@@ -2207,6 +2443,25 @@ impl Default for ApplicationCoordinator {
     }
 }
 
+fn parse_deaddrop_servers(payload: &[u8]) -> Result<Vec<String>, ApplicationCoordinatorError> {
+    let body = payload
+        .strip_prefix(DISCOVERY_LIST)
+        .and_then(|body| std::str::from_utf8(body).ok())
+        .ok_or(ApplicationCoordinatorError::InvalidDeaddropDiscovery)?;
+    let mut servers = Vec::new();
+    for (index, address) in body.lines().enumerate() {
+        if index >= MAX_DEADDROP_SERVERS {
+            return Err(ApplicationCoordinatorError::InvalidDeaddropDiscovery);
+        }
+        let server = crate::deaddrop::normalize_deaddrop_server(address)
+            .map_err(|_| ApplicationCoordinatorError::InvalidDeaddropDiscovery)?;
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    Ok(servers)
+}
+
 fn validate_offline_binding(
     session: &OneToOneSession,
     offline: &OfflineCoordinator,
@@ -2228,10 +2483,10 @@ fn validate_offline_binding(
     Ok(())
 }
 
-fn validate_staged_offline_binding(
+fn restore_contact_offline(
     session: &OneToOneSession,
     staged: &PersistedOfflineState,
-) -> Result<(), ApplicationCoordinatorError> {
+) -> Result<OfflineCoordinator, ApplicationCoordinatorError> {
     let pinned = session
         .config()
         .pinned_peer()
@@ -2245,7 +2500,8 @@ fn validate_staged_offline_binding(
         pinned.b32(),
         state,
     )?;
-    validate_offline_binding(session, &offline)
+    validate_offline_binding(session, &offline)?;
+    Ok(offline)
 }
 
 fn validate_ready_pinned_contact(
@@ -2448,6 +2704,8 @@ pub enum ApplicationCoordinatorError {
     OfflineEnrollmentUnexpectedSender,
     #[error("an established offline secret cannot be replaced")]
     OfflineEnrollmentReplacement,
+    #[error("invalid or unexpected deaddrop discovery message")]
+    InvalidDeaddropDiscovery,
     #[error("SAM shutdown was not requested")]
     SamShutdownNotRequested,
     #[error("SAM shutdown is not required")]

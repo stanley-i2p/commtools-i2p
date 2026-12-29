@@ -1,6 +1,7 @@
 use crate::deaddrop::{GetReplicaStatus, GetResult, PutReplicaStatus, PutResult};
 use crate::storage::DeaddropServerStat;
-use std::cmp::Ordering;
+use sha2::{Digest, Sha256};
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const ACTIVE_DEADDROP_REPLICA_COUNT: usize = 3;
@@ -12,6 +13,23 @@ pub struct DeaddropSelection {
     pub active: Vec<String>,
     pub operation: Vec<String>,
     pub candidate: Option<String>,
+}
+
+impl DeaddropSelection {
+    pub fn rotating_get_server(
+        &self,
+        key: &str,
+        configured: &[String],
+        turn: usize,
+    ) -> Option<String> {
+        let mut standby = message_ranking(key, configured);
+        standby.retain(|server| !self.active.contains(server));
+        if standby.is_empty() {
+            return None;
+        }
+        let server = &standby[turn % standby.len()];
+        (!self.operation.contains(server)).then(|| server.clone())
+    }
 }
 
 pub fn record_put_result(
@@ -95,12 +113,52 @@ pub fn select_deaddrop_servers(
     stats: &BTreeMap<String, DeaddropServerStat>,
     operation_sequence: u64,
 ) -> DeaddropSelection {
-    let ranked = ranked_deaddrop_servers(servers, stats);
-    let active = ranked
+    let mut active = ranked_deaddrop_servers(servers, stats);
+    active.truncate(ACTIVE_DEADDROP_REPLICA_COUNT);
+    with_exploration(active, servers, stats, operation_sequence)
+}
+
+pub fn select_message_replicas(
+    key: &str,
+    servers: &[String],
+    stats: &BTreeMap<String, DeaddropServerStat>,
+    operation_sequence: u64,
+) -> DeaddropSelection {
+    let mut active = message_ranking(key, servers);
+    active.truncate(ACTIVE_DEADDROP_REPLICA_COUNT);
+    with_exploration(active, servers, stats, operation_sequence)
+}
+
+fn message_ranking(key: &str, servers: &[String]) -> Vec<String> {
+    let mut prefix = Sha256::new();
+    prefix.update(b"commtools-i2p/deaddrop/replica/v1\0");
+    prefix.update(key.as_bytes());
+    prefix.update([0]);
+    let mut ranked = servers
         .iter()
-        .take(ACTIVE_DEADDROP_REPLICA_COUNT)
-        .cloned()
+        .map(|server| {
+            let score: [u8; 32] = prefix
+                .clone()
+                .chain_update(server.as_bytes())
+                .finalize()
+                .into();
+            (Reverse(score), server)
+        })
         .collect::<Vec<_>>();
+    ranked.sort_unstable();
+    ranked.dedup();
+    ranked
+        .into_iter()
+        .map(|(_, server)| server.clone())
+        .collect()
+}
+
+fn with_exploration(
+    active: Vec<String>,
+    servers: &[String],
+    stats: &BTreeMap<String, DeaddropServerStat>,
+    operation_sequence: u64,
+) -> DeaddropSelection {
     let active_set = active.iter().map(String::as_str).collect::<BTreeSet<_>>();
     let standby = servers
         .iter()
@@ -342,6 +400,92 @@ mod tests {
         );
 
         assert_eq!(stats["drop"].put_ok, u64::MAX);
+    }
+
+    #[test]
+    fn get_rotation_covers_standbys_and_finds_displaced_primary_first() {
+        let pool = servers(6);
+        let select =
+            |list: &[String]| select_message_replicas("message-1", list, &BTreeMap::new(), 1);
+        let before = select(&pool[..4]);
+        let after = select(&pool);
+        assert!(before.active.contains(&pool[3]));
+        let next = |turn| after.rotating_get_server("message-1", &pool, turn).unwrap();
+        assert_eq!(next(0), pool[3]);
+        assert_eq!(next(3), next(0));
+        let mut covered = after.active.clone();
+        covered.extend((0..3).map(next));
+        covered.sort();
+        assert_eq!(covered, pool);
+        assert!(
+            select(&pool[..3])
+                .rotating_get_server("message-1", &pool[..3], 0)
+                .is_none()
+        );
+        assert_ne!(
+            after.rotating_get_server("message-1", &pool[..3], 0),
+            Some(pool[3].clone())
+        );
+    }
+
+    #[test]
+    fn message_replicas_match_across_opposite_rankings_and_poll_sequences() {
+        use crate::offline::{OfflineContext, OfflineDirection};
+
+        let a = "a".repeat(52);
+        let b = "b".repeat(52);
+        let alice = OfflineContext::new([7; 32], &a, &b).unwrap();
+        let bob = OfflineContext::new([7; 32], &b, &a).unwrap();
+        let pool = servers(6);
+        let reversed = pool.iter().rev().cloned().collect::<Vec<_>>();
+        let preferred = |list: &[String]| {
+            list.iter()
+                .take(3)
+                .map(|server| {
+                    (
+                        server.clone(),
+                        DeaddropServerStat {
+                            get_ok: 10,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let left = preferred(&pool);
+        let right = preferred(&reversed);
+        let mut seen = BTreeSet::new();
+        for index in 0..32 {
+            let put = alice.directional_key(OfflineDirection::Send, index);
+            let get = bob.directional_key(OfflineDirection::Receive, index);
+            let sender = select_message_replicas(&put, &pool, &left, 1);
+            let receiver = select_message_replicas(&get, &reversed, &right, 10);
+            assert_eq!(sender.operation, receiver.active);
+            assert_eq!(sender.active.len(), 3);
+            assert_eq!(receiver.operation.len(), 4);
+            assert!(!receiver.active.contains(&receiver.operation[3]));
+            seen.extend(sender.active);
+        }
+        assert_eq!(seen, pool.into_iter().collect::<BTreeSet<_>>());
+    }
+
+    #[test]
+    fn message_replicas_have_stable_scores_and_minimal_list_churn() {
+        let pool = servers(6);
+        let select = |list: &[String]| {
+            select_message_replicas("message-1", list, &BTreeMap::new(), 1).active
+        };
+        assert_eq!(select(&pool), ["server-2", "server-1", "server-4"]);
+        assert_eq!(select(&pool[..4]), ["server-2", "server-1", "server-3"]);
+        assert_eq!(select(&pool[..5]), select(&pool));
+        for size in 0..=3 {
+            let mut selected = select(&pool[..size]);
+            selected.sort();
+            assert_eq!(selected, pool[..size]);
+        }
+        let mut duplicate = pool.clone();
+        duplicate.push(pool[2].clone());
+        assert_eq!(select(&duplicate), select(&pool));
     }
 
     #[test]

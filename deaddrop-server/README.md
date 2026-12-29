@@ -15,7 +15,8 @@ deaddrop-server/
 |-- Cargo.toml
 |-- README.md
 `-- src/
-    `-- main.rs
+    |-- main.rs
+    `-- recovery_tests.rs
 ```
 
 Official release binaries are currently provided for Linux x86_64 GNU only.
@@ -66,6 +67,10 @@ Usage: deaddrop-server [OPTIONS]
 Options:
   --sam <HOST:PORT>  SAM endpoint [default: 127.0.0.1:7656]
   --drops <COUNT>    Persistent drop identities to host [default: 1; max: 16]
+  --inbound-length <HOPS>      Inbound hops [default: 2; range: 1..=8]
+  --outbound-length <HOPS>     Outbound hops [default: 2; range: 1..=8]
+  --inbound-quantity <COUNT>   Inbound tunnels per drop [default: 3; range: 1..=16]
+  --outbound-quantity <COUNT>  Outbound tunnels per drop [default: 3; range: 1..=16]
   -h, --help         Show help
   -V, --version      Show version
 ```
@@ -74,6 +79,15 @@ For example:
 
 ```bash
 ./target/release/deaddrop-server --sam 127.0.0.1:7656 --drops 1
+```
+
+Tunnel settings apply to every drop, including after automatic SAM recovery.
+Length is the number of hops per tunnel. Quantity is the requested number of
+tunnels per direction, not a client limit. Restart with new arguments to
+change these settings. To request four tunnels each way at the default length:
+
+```bash
+./target/release/deaddrop-server --inbound-quantity 4 --outbound-quantity 4
 ```
 
 One server process can host multiple persistent drop identities, but drops on
@@ -91,6 +105,44 @@ updated server with:
 
 Using a lower count does not delete identities or blobs above that count; those
 drops are simply not served during that run.
+
+## Router recovery
+
+The server can start before SAM is available. Each drop retries independently
+after 5, 10, 20, 30 and then 60 seconds, reusing its persistent identity.
+Look for the per-drop "SAM session established" log line, not just a running
+process. If the router still holds a previous session, allow time for cleanup.
+
+While connected, the server watches for control socket closure and asks SAM
+for its own destination every 30 seconds with a 15-second reply deadline.
+An idle drop does not need incoming messages to stay online. This checks local
+SAM responsiveness, not internet connectivity or end-to-end I2P reachability.
+On session loss or shutdown, active requests have up to five seconds to finish.
+Blob expiration continues during router outages. Stop with SIGTERM or Ctrl+C.
+
+## Optional Linux service
+
+For automatic startup after a host reboot, an example systemd unit is shown
+below. Adjust the binary path, account, home directory and drop count first.
+Use the existing server account and data directory to preserve the same
+addresses. Stop any manually started instance before enabling the service.
+
+```ini
+[Unit]
+Description=CommTools DeadDrop server
+After=network.target
+
+[Service]
+User=deaddrop
+Environment=HOME=/home/deaddrop
+ExecStart=/usr/local/bin/deaddrop-server --drops 1
+Restart=on-failure
+RestartSec=15s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+```
 
 ## Data Directory
 
